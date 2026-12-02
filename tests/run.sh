@@ -186,19 +186,19 @@ echo "doctor"
 
 stale=$(new_repo stale); mkdir -p "$stale/graphify-out"; echo '{}' > "$stale/graphify-out/graph.json"
 out=$(cd "$stale" && "$cli" doctor 2>&1)
-check "doctor: no stale warning without a build marker" "$(! echo "$out" | grep -q 'stale:'; echo $?)" "got: $out"
+check "doctor: no stale warning without a build marker" "$(! grep -q 'stale:' <<< "$out"; echo $?)" "got: $out"
 git -C "$stale" rev-parse HEAD > "$stale/graphify-out/.repo-intel-built"
 git -C "$stale" add -A && git -C "$stale" -c user.email=t@t -c user.name=t commit -qm "commit the graph"
 out=$(cd "$stale" && "$cli" doctor 2>&1)
-check "doctor: committing only the graph does not mark it stale" "$(! echo "$out" | grep -q 'stale:'; echo $?)" "got: $out"
+check "doctor: committing only the graph does not mark it stale" "$(! grep -q 'stale:' <<< "$out"; echo $?)" "got: $out"
 echo 'x = 1' > "$stale/app.py"
 git -C "$stale" add -A && git -C "$stale" -c user.email=t@t -c user.name=t commit -qm "code change"
 out=$(cd "$stale" && "$cli" doctor 2>&1)
-check "doctor: a code-only commit does not mark the graph stale" "$(! echo "$out" | grep -q 'stale:'; echo $?)" "got: $out"
+check "doctor: a code-only commit does not mark the graph stale" "$(! grep -q 'stale:' <<< "$out"; echo $?)" "got: $out"
 echo '# decision' > "$stale/DECISIONS.md"
 git -C "$stale" add -A && git -C "$stale" -c user.email=t@t -c user.name=t commit -qm "doc change"
 out=$(cd "$stale" && "$cli" doctor 2>&1)
-check "doctor: a doc commit after the build marks the graph stale" "$(echo "$out" | grep -q 'stale: docs changed'; echo $?)" "got: $out"
+check "doctor: a doc commit after the build marks the graph stale" "$(grep -q 'stale: docs changed' <<< "$out"; echo $?)" "got: $out"
 
 echo "claude-md"
 
@@ -228,12 +228,12 @@ check "install claude-md is idempotent (no change, no backup)" \
 printf 'top\n<!-- repo-intel:global:begin -->\n@/gone/0.0.1/claude/CLAUDE.md\n<!-- repo-intel:global:end -->\nbottom\n' > "$gmd"
 out=$("$cli" doctor 2>&1); rc=$?
 check "doctor flags a broken import and exits nonzero" \
-  "$(echo "$out" | grep -q 'broken import' && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
+  "$(grep -q 'broken import' <<< "$out" && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
 "$cli" install claude-md >/dev/null 2>&1
 check "install claude-md repoints an old block in place" \
   "$(grep -qxF "@$stable" "$gmd" && ! grep -q '/gone/' "$gmd" && [ "$(head -1 "$gmd")" = top ] && [ "$(tail -1 "$gmd")" = bottom ] && [ "$(count_blocks "$gmd")" = 1 ]; echo $?)" "got: $(cat "$gmd")"
 out=$("$cli" doctor 2>&1)
-check "doctor reports the import as healthy after install" "$(echo "$out" | grep -qE "claude-md +$stable"; echo $?)" "got: $out"
+check "doctor reports the import as healthy after install" "$(grep -qE "claude-md +$stable" <<< "$out"; echo $?)" "got: $out"
 
 printf 'x\n<!-- repo-intel:global:begin -->\n@/a\nno end marker\n' > "$gmd"; before=$(cat "$gmd")
 "$cli" install claude-md >/dev/null 2>&1; rc=$?
@@ -253,12 +253,12 @@ check "install claude-md refuses a second unmatched begin marker and keeps the f
   "$([ $rc != 0 ] && [ "$(cat "$gmd")" = "$before" ]; echo $?)" "rc=$rc got: $(cat "$gmd")"
 out=$("$cli" doctor 2>&1); rc=$?
 check "doctor reports a malformed global block and exits nonzero" \
-  "$(echo "$out" | grep -q 'malformed' && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
+  "$(grep -q 'malformed' <<< "$out" && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
 
 printf '%s\n@%s\n' "$ib" "$plugin_md" > "$gmd"
 out=$("$cli" doctor 2>&1); rc=$?
 check "doctor does not call a block with no end marker healthy" \
-  "$(echo "$out" | grep -q 'malformed' && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
+  "$(grep -q 'malformed' <<< "$out" && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
 
 printf 'private\n' > "$gmd"; chmod 600 "$gmd"
 "$cli" install claude-md >/dev/null 2>&1
@@ -271,7 +271,7 @@ printf 'win\r\n%s\r\n@/old\r\n%s\r\n' "$ib" "$ie" > "$gmd"
 check "install claude-md updates a CRLF block and keeps CRLF" \
   "$([ $rc = 0 ] && grep -qF "@$stable"$'\r' "$gmd" && ! grep -q '/old' "$gmd"; echo $?)" "rc=$rc got: $(od -c "$gmd" | head -5)"
 out=$("$cli" doctor 2>&1)
-check "doctor reads a CRLF import as healthy" "$(echo "$out" | grep -qE "claude-md +$stable\$"; echo $?)" "got: $out"
+check "doctor reads a CRLF import as healthy" "$(grep -qE "claude-md +$stable\$" <<< "$out"; echo $?)" "got: $out"
 
 rm -f "$gmd" "$gmd".bak-repo-intel-*; ln -s "$work/nowhere/CLAUDE.md" "$gmd"
 "$cli" install claude-md >/dev/null 2>&1; rc=$?
@@ -341,7 +341,7 @@ check "install repoints a link to another plugin copy" \
 cfg_reset; mkdir -p "$CLAUDE_CONFIG_DIR/repo-intel"; ln -s "$work/gone/claude/CLAUDE.md" "$stable"
 out=$("$cli" doctor 2>&1); rc=$?
 check "doctor reports a dangling stable link and exits nonzero" \
-  "$(echo "$out" | grep -qE '^  claude-md-link +dangling' && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
+  "$(grep -qE '^  claude-md-link +dangling' <<< "$out" && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
 "$cli" install claude-md >/dev/null 2>&1; rc=$?
 check "install repoints a dangling link" \
   "$([ $rc = 0 ] && [ "$(readlink "$stable")" = "$plugin_md" ]; echo $?)" "rc=$rc link: $(ls -l "$stable")"
@@ -349,24 +349,24 @@ check "install repoints a dangling link" \
 cfg_reset; mkdir -p "$CLAUDE_CONFIG_DIR/repo-intel"; printf 'hand-written\n' > "$stable"; printf 'mine\n' > "$gmd"
 out=$("$cli" install claude-md 2>&1); rc=$?
 check "install refuses a regular file at the stable link path, nonzero exit" \
-  "$([ $rc != 0 ] && echo "$out" | grep -q 'not a symlink'; echo $?)" "rc=$rc out: $out"
+  "$([ $rc != 0 ] && grep -q 'not a symlink' <<< "$out"; echo $?)" "rc=$rc out: $out"
 check "the refused install changes nothing (file, CLAUDE.md, no backup)" \
   "$([ ! -L "$stable" ] && [ "$(cat "$stable")" = hand-written ] && [ "$(cat "$gmd")" = mine ] && ! ls "$gmd".bak-repo-intel-* >/dev/null 2>&1; echo $?)" "stable: $(ls -l "$stable") gmd: $(cat "$gmd")"
 out=$("$cli" doctor 2>&1); rc=$?
 check "doctor reports a regular file at the stable link path and exits nonzero" \
-  "$(echo "$out" | grep -qE '^  claude-md-link +regular file' && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
+  "$(grep -qE '^  claude-md-link +regular file' <<< "$out" && [ $rc != 0 ]; echo $?)" "rc=$rc got: $out"
 
 cfg_reset; mkdir -p "$CLAUDE_CONFIG_DIR/repo-intel"; ln -s "$work/plugin-old/claude/CLAUDE.md" "$stable"
 out=$("$cli" doctor 2>&1)
 check "doctor reports a link that points elsewhere" \
-  "$(echo "$out" | grep -qE '^  claude-md-link +points elsewhere'; echo $?)" "got: $out"
+  "$(grep -qE '^  claude-md-link +points elsewhere' <<< "$out"; echo $?)" "got: $out"
 cfg_reset; "$cli" install claude-md >/dev/null 2>&1; out=$("$cli" doctor 2>&1)
 check "doctor reports the stable link as ok after install" \
-  "$(echo "$out" | grep -qE "^  claude-md-link +ok "; echo $?)" "got: $out"
+  "$(grep -qE "^  claude-md-link +ok " <<< "$out"; echo $?)" "got: $out"
 cfg_reset; printf '%s\n@%s\n%s\n' "$ib" "$plugin_md" "$ie" > "$gmd"
 out=$("$cli" doctor 2>&1)
 check "doctor flags a block that still imports a versioned path" \
-  "$(echo "$out" | grep -qE '^  claude-md +versioned import'; echo $?)" "got: $out"
+  "$(grep -qE '^  claude-md +versioned import' <<< "$out"; echo $?)" "got: $out"
 
 # Content outside the managed block is preserved byte for byte.
 cfg_reset
@@ -433,7 +433,7 @@ cfg_reset
 echo "cli"
 
 out=$("$cli" help 2>&1)
-check "help prints usage" "$(echo "$out" | grep -q '^Usage: repo-intel'; echo $?)" "got: $out"
+check "help prints usage" "$(grep -q '^Usage: repo-intel' <<< "$out"; echo $?)" "got: $out"
 
 r=$(new_repo cfg)
 (cd "$r" && "$cli" config --backend litellm --model deepseek-v4-flash >/dev/null 2>&1)
@@ -443,7 +443,7 @@ check "config writes the repo backend" $? "got: $(cat "$r/.repo-intel.json" 2>/d
 jq -e '.llm.backend == "ollama"' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1
 check "config --global writes the user backend" $? "missing user config"
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "repo config wins over user config" "$(echo "$out" | grep -q 'backend=litellm'; echo $?)" "got: $out"
+check "repo config wins over user config" "$(grep -q 'backend=litellm' <<< "$out"; echo $?)" "got: $out"
 
 rm -f "$work/graphify.log"
 (cd "$r" && "$cli" build >/dev/null 2>&1)
@@ -550,7 +550,7 @@ mkdir -p "$work/dotfiles"
 printf '{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"/Users/x/.local/bin/graphify hook-guard read"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"npx codegraph prompt-hook"}]}]}}' > "$work/dotfiles/settings.json"
 ln -s "$work/dotfiles/settings.json" "$CLAUDE_CONFIG_DIR/settings.json"
 out=$("$cli" migrate-hooks 2>&1)
-check "migrate-hooks finds path-qualified and npx commands" "$(echo "$out" | grep -q 'hook-guard read' && echo "$out" | grep -q 'npx codegraph prompt-hook'; echo $?)" "got: $out"
+check "migrate-hooks finds path-qualified and npx commands" "$(grep -q 'hook-guard read' <<< "$out" && grep -q 'npx codegraph prompt-hook' <<< "$out"; echo $?)" "got: $out"
 "$cli" migrate-hooks --apply >/dev/null 2>&1
 check "migrate-hooks keeps a symlinked settings.json a symlink" "$([ -L "$CLAUDE_CONFIG_DIR/settings.json" ]; echo $?)" "symlink replaced"
 jq -e '.hooks == {}' "$work/dotfiles/settings.json" >/dev/null 2>&1
@@ -676,7 +676,7 @@ printf 'warning: 3 file(s) had syntax errors and may be partially extracted: A.s
 repo=$(new_repo build-warn)
 res=$(cd "$repo" && "$cli" build 2>&1); rc=$?
 check "a partial-parse warning still exits 0 by default" "$([ "$rc" = 0 ]; echo $?)" "exit code was $rc"
-echo "$res" | grep -q 'graphify: 3 file(s) could not be fully parsed'
+grep -q 'graphify: 3 file(s) could not be fully parsed' <<< "$res"
 check "default build prints the partial-parse count" $? "got: $res"
 
 repo=$(new_repo build-warn-strict)
@@ -696,15 +696,15 @@ check "--full --strict is accepted" "$([ "$rc" = 0 ]; echo $?)" "exit code was $
 repo=$(new_repo build-badflag)
 res=$(cd "$repo" && "$cli" build --bogus 2>&1); rc=$?
 check "an unknown build flag fails" "$([ "$rc" -ne 0 ]; echo $?)" "exit code was $rc"
-echo "$res" | grep -q 'Usage: repo-intel'
+grep -q 'Usage: repo-intel' <<< "$res"
 check "an unknown build flag prints usage" $? "got: $res"
 
 echo "instructions"
 
 r=$(new_repo instr-cg); mkdir -p "$r/.codegraph"
 out=$(cd "$r" && "$cli" instructions 2>&1)
-check "info line reports CLAUDE.md added" "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: added'; echo $?)" "got: $out"
-check "info line reports AGENTS.md added" "$(echo "$out" | grep -qx 'repo-intel: AGENTS.md: added'; echo $?)" "got: $out"
+check "info line reports CLAUDE.md added" "$(grep -qx 'repo-intel: CLAUDE.md: added' <<< "$out"; echo $?)" "got: $out"
+check "info line reports AGENTS.md added" "$(grep -qx 'repo-intel: AGENTS.md: added' <<< "$out"; echo $?)" "got: $out"
 grep -qF '<!-- repo-intel:begin -->' "$r/CLAUDE.md" && grep -qF '<!-- repo-intel:end -->' "$r/CLAUDE.md"
 check "codegraph-only: CLAUDE.md gets the managed block" $? "got: $(cat "$r/CLAUDE.md" 2>/dev/null)"
 grep -qF '<!-- repo-intel:begin -->' "$r/AGENTS.md"
@@ -730,7 +730,7 @@ cp "$r/CLAUDE.md" "$work/instr-both-claude-before"
 cp "$r/AGENTS.md" "$work/instr-both-agents-before"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "rerun with no change in graph presence reports unchanged" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: unchanged' && echo "$out" | grep -qx 'repo-intel: AGENTS.md: unchanged'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: unchanged' <<< "$out" && grep -qx 'repo-intel: AGENTS.md: unchanged' <<< "$out"; echo $?)" "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-both-claude-before" && cmp -s "$r/AGENTS.md" "$work/instr-both-agents-before"
 check "rerun with no change leaves file content identical" $? "content changed"
 
@@ -740,7 +740,7 @@ printf 'BEFORE line\n' > "$r/AGENTS.md"
 printf '%s\nAFTER line\n' "$(cat "$r/AGENTS.md")" > "$r/AGENTS.md"
 mkdir -p "$r/graphify-out"; echo '{}' > "$r/graphify-out/graph.json"
 out=$(cd "$r" && "$cli" instructions 2>&1)
-check "adding a second graph updates the block" "$(echo "$out" | grep -qx 'repo-intel: AGENTS.md: updated'; echo $?)" "got: $out"
+check "adding a second graph updates the block" "$(grep -qx 'repo-intel: AGENTS.md: updated' <<< "$out"; echo $?)" "got: $out"
 grep -qxF 'BEFORE line' "$r/AGENTS.md"
 check "update preserves content before the block" $? "got: $(cat "$r/AGENTS.md")"
 grep -qxF 'AFTER line' "$r/AGENTS.md"
@@ -751,14 +751,14 @@ check "update adds the newly available graphify section" $? "got: $(cat "$r/AGEN
 r=$(new_repo instr-nograph)
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "no graph: nothing created, info says no graph found" \
-  "$([ ! -e "$r/CLAUDE.md" ] && [ ! -e "$r/AGENTS.md" ] && echo "$out" | grep -qx 'repo-intel: CLAUDE.md: no graph found'; echo $?)" "got: $out; CLAUDE.md exists: $([ -e "$r/CLAUDE.md" ] && echo yes || echo no)"
+  "$([ ! -e "$r/CLAUDE.md" ] && [ ! -e "$r/AGENTS.md" ] && grep -qx 'repo-intel: CLAUDE.md: no graph found' <<< "$out"; echo $?)" "got: $out; CLAUDE.md exists: $([ -e "$r/CLAUDE.md" ] && echo yes || echo no)"
 
 r=$(new_repo instr-symlink); mkdir -p "$r/.codegraph"
 printf 'shared notes\n' > "$r/AGENTS.md"
 ln -s AGENTS.md "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "symlinked CLAUDE.md -> AGENTS.md: one shared info line" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md, AGENTS.md (same file): added'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md, AGENTS.md (same file): added' <<< "$out"; echo $?)" "got: $out"
 check "symlinked CLAUDE.md -> AGENTS.md: CLAUDE.md stays a symlink" "$([ -L "$r/CLAUDE.md" ]; echo $?)" "symlink replaced by a regular file"
 grep -qF 'shared notes' "$r/AGENTS.md" && grep -qF '<!-- repo-intel:begin -->' "$r/AGENTS.md"
 check "symlinked CLAUDE.md -> AGENTS.md: the shared file has both the old content and the block" $? "got: $(cat "$r/AGENTS.md")"
@@ -771,7 +771,7 @@ r=$(new_repo instr-migrate); mkdir -p "$r/.codegraph"
 printf 'mine\n\n%s\n## Code graphs\n\nold full note\n%s\n' '<!-- repo-intel:begin -->' '<!-- repo-intel:end -->' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "an old full block in CLAUDE.md is replaced by the import" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: updated'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: updated' <<< "$out"; echo $?)" "got: $out"
 printf 'mine\n\n%s\n@AGENTS.md\n%s\n' '<!-- repo-intel:begin -->' '<!-- repo-intel:end -->' > "$work/instr-migrate-want"
 cmp -s "$r/CLAUDE.md" "$work/instr-migrate-want"
 check "migrated CLAUDE.md keeps its own content and holds only the import" $? "got: $(cat "$r/CLAUDE.md")"
@@ -781,13 +781,13 @@ printf '@AGENTS.md\n\nmore notes\n' > "$r/CLAUDE.md"
 cp "$r/CLAUDE.md" "$work/instr-own-import.orig"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "CLAUDE.md that already imports AGENTS.md: reported, not given a block" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: unchanged (already imports AGENTS.md)'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: unchanged (already imports AGENTS.md)' <<< "$out"; echo $?)" "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-own-import.orig"
 check "CLAUDE.md that already imports AGENTS.md: left byte for byte untouched" $? "got: $(cat "$r/CLAUDE.md")"
 grep -qF '<!-- repo-intel:begin -->' "$r/AGENTS.md"
 check "CLAUDE.md that already imports AGENTS.md: AGENTS.md still gets the note" $? "got: $(cat "$r/AGENTS.md" 2>/dev/null)"
 out=$(cd "$r" && "$cli" doctor 2>&1)
-echo "$out" | grep -qE '^  instructions +present$'
+grep -qE '^  instructions +present$' <<< "$out"
 check "doctor counts a hand-written @AGENTS.md import as present" $? "got: $out"
 
 r=$(new_repo instr-own-import-old-block); mkdir -p "$r/.codegraph"
@@ -796,7 +796,7 @@ cp "$r/CLAUDE.md" "$work/instr-own-import-old-block.orig"
 printf '\n%s\nold full note\n%s\n' '<!-- repo-intel:begin -->' '<!-- repo-intel:end -->' >> "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a hand-written import plus an old block: the now redundant block is removed" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: removed (already imports AGENTS.md)'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: removed (already imports AGENTS.md)' <<< "$out"; echo $?)" "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-own-import-old-block.orig"
 check "a hand-written import plus an old block: only the import is left" $? "got: $(cat "$r/CLAUDE.md")"
 
@@ -804,14 +804,14 @@ r=$(new_repo instr-fenced-import); mkdir -p "$r/.codegraph"
 printf 'Example:\n\n```\n@AGENTS.md\n```\n' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "an @AGENTS.md line inside a code fence is not taken as an import" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: added'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: added' <<< "$out"; echo $?)" "got: $out"
 
 r=$(new_repo instr-remove); mkdir -p "$r/.codegraph"
 printf 'My own CLAUDE.md notes.\n\nSecond paragraph.\n' > "$r/CLAUDE.md"
 cp "$r/CLAUDE.md" "$work/instr-remove-orig"
 (cd "$r" && "$cli" instructions >/dev/null 2>&1)
 out=$(cd "$r" && "$cli" instructions --remove 2>&1)
-check "--remove reports removed" "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: removed'; echo $?)" "got: $out"
+check "--remove reports removed" "$(grep -qx 'repo-intel: CLAUDE.md: removed' <<< "$out"; echo $?)" "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-remove-orig"
 check "--remove restores the original content exactly" $? "got: $(cat "$r/CLAUDE.md")"
 check "--remove never deletes AGENTS.md itself" "$([ -e "$r/AGENTS.md" ]; echo $?)" "AGENTS.md is gone"
@@ -820,7 +820,7 @@ r=$(new_repo instr-remove-untouched)
 printf 'nothing to remove here\n' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions --remove 2>&1)
 check "--remove on a file with no block leaves it untouched" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: unchanged' && grep -qxF 'nothing to remove here' "$r/CLAUDE.md"; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: unchanged' <<< "$out" && grep -qxF 'nothing to remove here' "$r/CLAUDE.md"; echo $?)" "got: $out"
 
 r=$(new_repo instr-setup)
 out=$(cd "$r" && "$cli" setup 2>&1); rc=$?
@@ -832,15 +832,15 @@ check "setup writes the managed block into AGENTS.md" $? "got: $(cat "$r/AGENTS.
 
 rsetup=$(new_repo instr-doctor)
 out=$(cd "$rsetup" && "$cli" doctor 2>&1)
-echo "$out" | grep -qE '^  instructions +n/a \(no graph yet\)$'
+grep -qE '^  instructions +n/a \(no graph yet\)$' <<< "$out"
 check "doctor reports instructions n/a when there is no graph at all" $? "got: $out"
 mkdir -p "$rsetup/.codegraph"
 out=$(cd "$rsetup" && "$cli" doctor 2>&1)
-echo "$out" | grep -qE '^  instructions +missing \(run: repo-intel instructions\)$'
+grep -qE '^  instructions +missing \(run: repo-intel instructions\)$' <<< "$out"
 check "doctor reports instructions missing once a graph exists but the block does not" $? "got: $out"
 (cd "$rsetup" && "$cli" instructions >/dev/null 2>&1)
 out=$(cd "$rsetup" && "$cli" doctor 2>&1)
-echo "$out" | grep -qE '^  instructions +present$'
+grep -qE '^  instructions +present$' <<< "$out"
 check "doctor reports instructions present after they are written" $? "got: $out"
 check "doctor's exit status is unaffected by the instructions line" "$(cd "$rsetup" && "$cli" doctor >/dev/null 2>&1; echo $?)" ""
 
@@ -851,7 +851,7 @@ r=$(new_repo instr-crlf); mkdir -p "$r/.codegraph"
 awk '{printf "%s\r\n", $0}' "$r/AGENTS.md" > "$r/AGENTS.md.crlf" && mv "$r/AGENTS.md.crlf" "$r/AGENTS.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a CRLF-converted file: rerun recognises the existing block instead of duplicating it" \
-  "$(echo "$out" | grep -qx 'repo-intel: AGENTS.md: unchanged'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: AGENTS.md: unchanged' <<< "$out"; echo $?)" "got: $out"
 begins=$(grep -cF '<!-- repo-intel:begin -->' "$r/AGENTS.md")
 check "a CRLF-converted file: still has exactly one begin marker" "$([ "$begins" = 1 ]; echo $?)" "got $begins begin markers"
 
@@ -861,7 +861,7 @@ awk '{printf "%s\r\n", $0}' "$r/AGENTS.md" > "$r/AGENTS.md.crlf" && mv "$r/AGENT
 mkdir -p "$r/graphify-out"; echo '{}' > "$r/graphify-out/graph.json"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a CRLF-converted file: adding a second graph updates, not duplicates, the block" \
-  "$(echo "$out" | grep -qx 'repo-intel: AGENTS.md: updated'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: AGENTS.md: updated' <<< "$out"; echo $?)" "got: $out"
 begins=$(grep -cF '<!-- repo-intel:begin -->' "$r/AGENTS.md")
 check "a CRLF-converted file: update still leaves exactly one begin marker" "$([ "$begins" = 1 ]; echo $?)" "got $begins begin markers"
 line=$(grep -F 'Refresh when stale' "$r/AGENTS.md")
@@ -925,7 +925,7 @@ End of notes.
 MARKDOWN
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a fenced example block: instructions adds a real block, not fooled by the fenced one" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: added'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: added' <<< "$out"; echo $?)" "got: $out"
 begins=$(grep -cF '<!-- repo-intel:begin -->' "$r/CLAUDE.md")
 check "a fenced example block: now has two begin markers total (the example, and the real one)" \
   "$([ "$begins" = 2 ]; echo $?)" "got $begins"
@@ -936,7 +936,7 @@ r=$(new_repo instr-nul); mkdir -p "$r/.codegraph"
 printf 'before\x00after\n' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a file with an embedded NUL byte: instructions still adds the block" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: added'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: added' <<< "$out"; echo $?)" "got: $out"
 head -n1 "$r/CLAUDE.md" > "$work/instr-nul-got.bin"
 printf 'before\x00after\n' > "$work/instr-nul-want.bin"
 cmp -s "$work/instr-nul-got.bin" "$work/instr-nul-want.bin"
@@ -966,7 +966,7 @@ printf '<!-- repo-intel:begin -->\nA\n<!-- repo-intel:end -->\n<!-- repo-intel:b
 cp "$r/CLAUDE.md" "$work/instr-dup-begin.orig"
 out=$(cd "$r" && "$cli" instructions 2>&1); rc=$?
 check "two begin/end pairs outside any fence: instructions dies naming the file" "$([ "$rc" -ne 0 ]; echo $?)" "exit code was $rc; output: $out"
-echo "$out" | grep -q 'CLAUDE.md'
+grep -q 'CLAUDE.md' <<< "$out"
 check "the die message names the file" $? "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-dup-begin.orig"
 check "two begin/end pairs: the file is left untouched" $? "got: $(cat "$r/CLAUDE.md")"
@@ -975,14 +975,14 @@ r=$(new_repo instr-trailing-ws); mkdir -p "$r/.codegraph"
 printf '<!-- repo-intel:begin -->   \n## x\n<!-- repo-intel:end -->\t\n' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" instructions 2>&1)
 check "a marker with trailing spaces/tabs: still recognised, file updated in place not duplicated" \
-  "$(echo "$out" | grep -qx 'repo-intel: CLAUDE.md: updated'; echo $?)" "got: $out"
+  "$(grep -qx 'repo-intel: CLAUDE.md: updated' <<< "$out"; echo $?)" "got: $out"
 begins=$(grep -cF '<!-- repo-intel:begin -->' "$r/CLAUDE.md")
 check "a marker with trailing spaces/tabs: exactly one begin marker after the update" "$([ "$begins" = 1 ]; echo $?)" "got $begins"
 
 r=$(new_repo instr-doctor-invalid); mkdir -p "$r/.codegraph"
 printf '<!-- repo-intel:begin -->\nA\n<!-- repo-intel:end -->\n<!-- repo-intel:begin -->\nB\n<!-- repo-intel:end -->\n' > "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" doctor 2>&1); rc=$?
-echo "$out" | grep -qE '^  instructions +invalid \('
+grep -qE '^  instructions +invalid \(' <<< "$out"
 check "doctor reports invalid for a malformed block instead of present" $? "got: $out"
 check "doctor's exit status is unaffected by a malformed block" "$([ "$rc" = 0 ]; echo $?)" "exit code was $rc"
 
@@ -1036,7 +1036,7 @@ check "...and the real target actually received the block" $? "got: $(cat "$r/su
 r=$(new_repo instr-escape-doctor-dangling); mkdir -p "$r/.codegraph"
 ln -s nonexistent-target.md "$r/CLAUDE.md"
 out=$(cd "$r" && "$cli" doctor 2>&1); rc=$?
-echo "$out" | grep -qE '^  instructions +invalid \(dangling symlink\)$'
+grep -qE '^  instructions +invalid \(dangling symlink\)$' <<< "$out"
 check "doctor reports invalid (dangling symlink) rather than present or missing" $? "got: $out"
 check "doctor's exit status is unaffected by a dangling symlink" "$([ "$rc" = 0 ]; echo $?)" "exit code was $rc"
 
@@ -1048,12 +1048,12 @@ cp "$r/CLAUDE.md" "$work/instr-unterminated-fence.orig"
 out=$(cd "$r" && "$cli" instructions 2>&1); rc=$?
 check "a file ending inside an open fence: instructions dies instead of appending inside it" \
   "$([ "$rc" -ne 0 ]; echo $?)" "exit code was $rc; output: $out"
-echo "$out" | grep -q 'unterminated code fence'
+grep -q 'unterminated code fence' <<< "$out"
 check "the die message names the problem" $? "got: $out"
 cmp -s "$r/CLAUDE.md" "$work/instr-unterminated-fence.orig"
 check "an unterminated fence: the file is left untouched" $? "got: $(cat "$r/CLAUDE.md")"
 out=$(cd "$r" && "$cli" doctor 2>&1)
-echo "$out" | grep -qE '^  instructions +invalid \('
+grep -qE '^  instructions +invalid \(' <<< "$out"
 check "doctor reports invalid for an unterminated fence" $? "got: $out"
 
 echo "instructions: atomic write"
@@ -1179,7 +1179,7 @@ ln "$r/CLAUDE.md" "$work/instr-hardlinked-witness"
 out=$(cd "$r" && "$cli" instructions 2>&1); rc=$?
 check "a hardlinked CLAUDE.md/AGENTS.md pair: instructions dies instead of un-sharing them" \
   "$([ "$rc" -ne 0 ]; echo $?)" "exit code was $rc; output: $out"
-echo "$out" | grep -q 'CLAUDE.md'
+grep -q 'CLAUDE.md' <<< "$out"
 check "the die message names the hardlinked file" $? "got: $out"
 grep -qxF 'shared content' "$r/CLAUDE.md" && grep -qxF 'shared content' "$r/AGENTS.md"
 check "a hardlinked pair: both files are left with their original content" $? \
@@ -1192,7 +1192,7 @@ r=$(new_repo instr-hardlinked-doctor); mkdir -p "$r/.codegraph"
 printf 'shared\n' > "$r/CLAUDE.md"
 ln "$r/CLAUDE.md" "$r/AGENTS.md"
 out=$(cd "$r" && "$cli" doctor 2>&1); rc=$?
-echo "$out" | grep -qE '^  instructions +invalid \(hardlinked file\)$'
+grep -qE '^  instructions +invalid \(hardlinked file\)$' <<< "$out"
 check "doctor reports invalid (hardlinked file) for a hardlinked pair" $? "got: $out"
 check "doctor's exit status is unaffected by a hardlinked pair" "$([ "$rc" = 0 ]; echo $?)" "exit code was $rc"
 
@@ -1201,7 +1201,7 @@ echo "tools"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 r=$(new_repo tools-cfg)
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "tools defaults to both" "$(echo "$out" | grep -q ' tools=both$'; echo $?)" "got: $out"
+check "tools defaults to both" "$(grep -q ' tools=both$' <<< "$out"; echo $?)" "got: $out"
 (cd "$r" && "$cli" config --backend litellm --model m1 >/dev/null 2>&1)
 (cd "$r" && "$cli" config --tools codegraph >/dev/null 2>&1)
 jq -e '. == {"llm":{"backend":"litellm","model":"m1"},"tools":"codegraph"}' "$r/.repo-intel.json" >/dev/null 2>&1
@@ -1216,18 +1216,18 @@ check "config --tools rejects an unknown value and writes nothing" \
 out=$(cd "$r" && "$cli" config --model x 2>&1); rc=$?
 check "config --model without --backend is refused" "$([ $rc != 0 ]; echo $?)" "rc=$rc out: $out"
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "config --show reports the repo tools" "$(echo "$out" | grep -q ' tools=codegraph$'; echo $?)" "got: $out"
+check "config --show reports the repo tools" "$(grep -q ' tools=codegraph$' <<< "$out"; echo $?)" "got: $out"
 out=$(cd "$r" && REPO_INTEL_TOOLS=graphify "$cli" config --show 2>&1)
-check "REPO_INTEL_TOOLS overrides the config file" "$(echo "$out" | grep -q ' tools=graphify$'; echo $?)" "got: $out"
+check "REPO_INTEL_TOOLS overrides the config file" "$(grep -q ' tools=graphify$' <<< "$out"; echo $?)" "got: $out"
 
 ru=$(new_repo tools-user)
 printf '{"llm":{"backend":"litellm"}}' > "$ru/.repo-intel.json"
 mkdir -p "$XDG_CONFIG_HOME/repo-intel"
 printf '{"tools":"graphify"}' > "$XDG_CONFIG_HOME/repo-intel/config.json"
 out=$(cd "$ru" && "$cli" config --show 2>&1)
-check "tools falls back to the user config when the repo config has none" "$(echo "$out" | grep -q ' tools=graphify$'; echo $?)" "got: $out"
+check "tools falls back to the user config when the repo config has none" "$(grep -q ' tools=graphify$' <<< "$out"; echo $?)" "got: $out"
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "repo tools win over user tools" "$(echo "$out" | grep -q ' tools=codegraph$'; echo $?)" "got: $out"
+check "repo tools win over user tools" "$(grep -q ' tools=codegraph$' <<< "$out"; echo $?)" "got: $out"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 
 rm -f "$work/graphify.log" "$work/codegraph.log"
@@ -1248,7 +1248,7 @@ rm -f "$work/graphify.log" "$work/codegraph.log"
 printf '{"tools":"graphfy"}' > "$r/.repo-intel.json"
 out=$(cd "$r" && "$cli" build 2>&1); rc=$?
 check "an unknown tools value fails the build before running anything" \
-  "$([ $rc != 0 ] && echo "$out" | grep -q 'tools must be' && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ]; echo $?)" \
+  "$([ $rc != 0 ] && grep -q 'tools must be' <<< "$out" && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ]; echo $?)" \
   "rc=$rc out: $out"
 
 mkdir -p "$work/bin-nocg"
@@ -1257,15 +1257,15 @@ ln -sf "$(command -v jq)" "$work/bin-nocg/jq"
 printf '{"tools":"codegraph"}' > "$r/.repo-intel.json"
 out=$(cd "$r" && PATH="$work/bin-nocg:/usr/bin:/bin" "$cli" build 2>&1); rc=$?
 check "tools=codegraph with codegraph missing fails the build instead of doing nothing" \
-  "$([ $rc != 0 ] && echo "$out" | grep -q 'codegraph missing'; echo $?)" "rc=$rc out: $out"
+  "$([ $rc != 0 ] && grep -q 'codegraph missing' <<< "$out"; echo $?)" "rc=$rc out: $out"
 
 mkdir -p "$r/.codegraph" "$r/graphify-out" && printf '{}\n' > "$r/graphify-out/graph.json"
 out=$(cd "$r" && PATH="$work/bin-nocg:/usr/bin:/bin" REPO_INTEL_TOOLS=graphify "$cli" doctor 2>&1)
 check "doctor: an unused, missing tool is not reported MISSING" \
-  "$(echo "$out" | grep -qE '^  codegraph +not installed, not used \(tools=graphify\)$' && ! echo "$out" | grep -q MISSING; echo $?)" "got: $out"
+  "$(grep -qE '^  codegraph +not installed, not used \(tools=graphify\)$' <<< "$out" && ! grep -q MISSING <<< "$out"; echo $?)" "got: $out"
 out=$(cd "$r" && "$cli" doctor 2>&1)
 check "doctor shows tools and marks the off tool's graph as off" \
-  "$(echo "$out" | grep -qE '^  tools +codegraph$' && echo "$out" | grep -qE '^  graphify-graph +off \(tools=codegraph\)$' && echo "$out" | grep -qE '^  codegraph-index +present$'; echo $?)" "got: $out"
+  "$(grep -qE '^  tools +codegraph$' <<< "$out" && grep -qE '^  graphify-graph +off \(tools=codegraph\)$' <<< "$out" && grep -qE '^  codegraph-index +present$' <<< "$out"; echo $?)" "got: $out"
 
 (cd "$r" && "$cli" instructions >/dev/null 2>&1)
 check "instructions leave the off tool out even when its graph is on disk" \
@@ -1296,14 +1296,15 @@ if [ -z "$real_graphify" ]; then
   echo "  skip  real graphify not on PATH; skipping stderr-wording contract test"
 else
   sv=$(new_repo svelte-contract)
+  # Leave no recoverable symbol: graphify can parse a partial declaration without warning.
   /bin/cat > "$sv/Bad.svelte" <<'SVELTE'
 <script>
-  let x = {
+  } } }
 </script>
 SVELTE
   res=$(cd "$sv" && PATH=$orig_path "$real_graphify" extract . --code-only 2>&1 1>/dev/null)
   # Mirrors partial_parse_pattern in bin/repo-intel; catches upstream wording drift.
-  echo "$res" | grep -Eq '[0-9]+ file\(s\) had syntax errors'
+  grep -Eq '[0-9]+ file\(s\) had syntax errors' <<< "$res"
   check "real graphify's stderr still matches the partial-parse count wording" $? "got: $res"
 fi
 
