@@ -10,8 +10,9 @@ The CLI is `repo-intel` (on PATH while the plugin is enabled; otherwise
 
 1. `repo-intel doctor`. Read the report, then act only on what it lists. Its
    `tools` line says which tools the repo uses. If the user wants only one,
-   run `repo-intel config --tools codegraph` (or `graphify`); every later step
-   then skips the other one. A tool reported as "not used" is not a problem.
+   direct them to **Graph tools** in `/plugin configure repo-intel@kolezka`.
+   The choice applies to every repo using that Claude profile. For one run only,
+   use `REPO_INTEL_TOOLS=codegraph` or `graphify`. A tool marked "not used" is not missing.
 2. Missing `graphify` or `codegraph`: ask the user before installing, then run
    `repo-intel install`. It uses uv or pipx for graphify and pnpm or npm for
    codegraph. It also imports this plugin's routing note into the global
@@ -20,9 +21,10 @@ The CLI is `repo-intel` (on PATH while the plugin is enabled; otherwise
 3. Backend unset: ask which backend builds the graph. Offer the providers from
    `graphify provider list`, `ollama` for a local model, `agent` to build with
    the current agent CLI (its subagents run `/graphify`; `repo-intel build` then
-   indexes code only), and `code-only` for no LLM at all. Then run `repo-intel config --backend <name> [--model <model>] [--base-url <url>]`.
-   Add `--global` for a machine-wide default. API keys stay in environment variables
-   and never go in the config file.
+   indexes code only), and `code-only` for no LLM at all. Have the user enter
+   the backend and optional model or base URL in `/plugin configure repo-intel@kolezka`
+   (use the actual marketplace ID if installed elsewhere). Follow Claude's reload or
+   restart prompt, then check `repo-intel config --show`. API keys stay in the environment.
 4. `repo-intel setup`. It indexes codegraph, adds `.codegraph/` and
    `graphify-out/cache/` to `.gitignore`, installs graphify's git hooks, runs
    the first build, then writes a short "Code graphs" block into `AGENTS.md`
