@@ -1,0 +1,35 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # tests/dsh.test.mjs runs `bun install --frozen-lockfile` in a copy of dsh/.
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run CLI and hook tests
+        run: bash tests/run.sh
+
+      - name: Run DSH adapter tests
+        run: node --test tests/dsh.test.mjs
