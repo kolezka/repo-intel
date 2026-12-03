@@ -1,6 +1,6 @@
 {
   "name": "repo-intel",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "description": "Installs codegraph and graphify in a repository, keeps both graphs fresh, routes the agent to the right one through a CLAUDE.md import, and runs graphify's semantic extraction on a configured LLM backend (LiteLLM, Ollama, OpenAI-compatible) instead of agent subagents.",
   "author": {
     "name": "Mariusz Rakus"
@@ -11,7 +11,12 @@
       "type": "string",
       "title": "Graph tools",
       "description": "Tools used in this profile. Inherit uses the machine-wide setting, or both tools if unset.",
-      "options": ["inherit", "both", "codegraph", "graphify"],
+      "options": [
+        "inherit",
+        "both",
+        "codegraph",
+        "graphify"
+      ],
       "default": "inherit"
     },
     "backend": {
