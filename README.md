@@ -74,7 +74,8 @@ the new one. `repo-intel doctor` reports the link (ok, dangling, points elsewher
 regular file) and whether the block imports it.
 
 `repo-intel doctor` also reports a graphify graph as stale when docs changed since the
-last `repo-intel build` (graphify's own git hook keeps code current).
+last `repo-intel build`, committed or not (staged, unstaged and new untracked files
+count). graphify's own git hook keeps code current.
 
 Besides that link hook, there is a guard on PreToolUse Skill, Agent and Task. With a backend configured
 it denies `/graphify` builds and graphify extraction subagents (also in a repo with no
@@ -127,7 +128,10 @@ The tool that is off is skipped everywhere: a bare `install` does not install it
 (`install graphify` or `install codegraph` still does), `setup` neither indexes it nor
 adds its `.gitignore` entry nor installs its git hooks, `build` does not run it,
 `doctor` reports it as off instead of missing, and `instructions` leaves it out of the
-note even if its old output is still on disk. With `tools=codegraph`, a missing
+note even if its old output is still on disk. Turning graphify off after it was set up
+leaves its git hooks rebuilding the graph on every commit: `doctor` reports them, and the
+next `setup` removes them with `graphify hook uninstall`, which keeps any other content in
+the hook files. With `tools=codegraph`, a missing
 `codegraph` fails the build rather than doing nothing. The build guard hook does not
 read `tools`.
 
@@ -138,8 +142,8 @@ Open the dialog once in the profile you want to configure. Copy `tools` to **Gra
 ## LLM backend
 
 `repo-intel build` calls `graphify extract --backend <backend> [--model <model>]`.
-If the repo tracks any `.svelte` files, `build` first adds `*.svelte` to `.graphifyignore`
-(graphify cannot parse Svelte; codegraph already covers it).
+graphify indexes `.svelte` files itself. Older versions of this plugin added `*.svelte` to
+`.graphifyignore`; `doctor` points that line out, and you can delete it.
 
 | Backend | Notes |
 |---|---|
@@ -171,7 +175,9 @@ printing a count; pass `--strict` to fail the build in that case instead.
 If `~/.claude/settings.json` already runs `graphify hook-guard` (PreToolUse on every Bash,
 Grep, Read and Glob) or `codegraph prompt-hook` (every prompt), both fire next to this
 plugin. `repo-intel migrate-hooks --apply` removes exactly those entries (bare, `npx`,
-`uvx` or absolute-path forms), keeps a timestamped backup and prints the undo command.
+`uvx`, `bunx`, `pnpx` or path forms), keeps a timestamped backup and prints the undo
+command. A command that only mentions one of them, or chains something after it, is
+yours and stays. The file keeps its permissions.
 A symlinked `settings.json` is edited through the link, so a dotfiles setup stays intact.
 `hook-guard read` is dropped rather than replaced; the routing note in `claude/CLAUDE.md` covers searches.
 
@@ -183,7 +189,9 @@ node --test tests/dsh.test.mjs
 ```
 
 The tests use fake `graphify` and `codegraph` binaries and a temporary `HOME`; they never
-touch your real settings or call an LLM.
+touch your real settings or call an LLM. When a real `graphify` is on `PATH`, a few
+contract tests also run it on tiny fixtures to catch upstream changes. CI runs both
+suites on every pull request and push to `main`.
 
 ## Releasing
 

@@ -122,8 +122,9 @@ resolve_tools() {
   return 0
 }
 
-# Hook commands this plugin replaces, bare or path-qualified (npx, uvx, /abs/path).
-replaced_hooks='(^|[/[:space:]])graphify hook-guard|(^|[/[:space:]])codegraph prompt-hook'
+# Hook commands this plugin replaces: the whole command is one invocation, bare or
+# through npx/uvx/bunx/pnpx or a path. A command that only mentions it is left alone.
+replaced_hooks='^[[:space:]]*((npx|uvx|bunx|pnpx)([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?([^[:space:]]*/)?(graphify[[:space:]]+hook-guard|codegraph[[:space:]]+prompt-hook)([[:space:]]+[-[:alnum:]_.=]+)*[[:space:]]*$'
 
 cmd_doctor() {
   local ok=0 root settings dup t imported stable link_target used
@@ -148,11 +149,17 @@ cmd_doctor() {
     if [[ $USE_CODEGRAPH == 0 ]]; then printf '  %-15s off (tools=%s)\n' codegraph-index "$TOOLS"
     elif [[ -d $root/.codegraph ]]; then printf '  %-15s present\n' codegraph-index; has_cg=1
     else printf '  %-15s none (run: repo-intel setup)\n' codegraph-index; fi
-    if [[ $USE_GRAPHIFY == 0 ]]; then printf '  %-15s off (tools=%s)\n' graphify-graph "$TOOLS"
+    if [[ $USE_GRAPHIFY == 0 ]]; then
+      printf '  %-15s off (tools=%s)\n' graphify-graph "$TOOLS"
+      graphify_hooks_installed "$root" && \
+        printf '  %-15s still installed and rebuilding the graph on commit (run: repo-intel setup)\n' graphify-hooks
     elif [[ -f $root/graphify-out/graph.json ]]; then
       printf '  %-15s present\n' graphify-graph; has_gf=1
       graph_is_stale "$root" && printf '  %-15s stale: docs changed since the last build (run: repo-intel build)\n' graphify-graph
     else printf '  %-15s none (run: repo-intel build)\n' graphify-graph; fi
+    # Older repo-intel versions added this; graphify now indexes Svelte itself.
+    [[ $USE_GRAPHIFY == 1 ]] && grep -qxF '*.svelte' "$root/.graphifyignore" 2>/dev/null && \
+      printf '  %-15s *.svelte is excluded from graphify; remove that line to index Svelte\n' graphifyignore
     instructions_status "$root" "$has_cg" "$has_gf"
     printf '  %-15s %s\n' instructions "$INSTR_STATUS"
   fi
@@ -199,8 +206,11 @@ graph_is_stale() {
   local root=$1 built changed
   built=$(cat "$root/graphify-out/.repo-intel-built" 2>/dev/null || true)
   [[ -n $built ]] || return 1
+  # Commits since the build, plus staged, unstaged and untracked edits not committed yet.
   # Capture first: grep -q on a pipe can SIGPIPE git, which pipefail reports as no match.
-  changed=$(git -C "$root" diff --name-only "$built" HEAD -- . 2>/dev/null | grep -v '^graphify-out/' || true)
+  changed=$( { git -C "$root" diff --name-only "$built" -- . 2>/dev/null
+               git -C "$root" ls-files --others --exclude-standard -- . 2>/dev/null; } \
+             | grep -v '^graphify-out/' || true)
   grep -Eiq '\.(md|mdx|markdown|txt|rst|pdf|docx|xlsx|png|jpe?g|webp|gif)$' <<<"$changed"
 }
 
@@ -309,18 +319,15 @@ ensure_gitignore() {
   done
 }
 
-# graphify parses .svelte with the JS grammar and extracts nothing useful from it;
-# codegraph already handles Svelte correctly, so keep graphify off those files.
-ensure_graphifyignore() {
-  local root=$1 entry='*.svelte'
-  # No pipe to grep here: with many tracked files, git's output can exceed the
-  # pipe buffer and SIGPIPE it once grep -q exits early, which pipefail turns
-  # into a false "no matches" and silently skips the ignore entry.
-  [[ -n $(git -C "$root" ls-files -- "$entry" 2>/dev/null) ]] || return 0
-  grep -qxF "$entry" "$root/.graphifyignore" 2>/dev/null || {
-    printf '%s\n' "$entry" >> "$root/.graphifyignore"
-    info "added $entry to .graphifyignore (graphify cannot parse Svelte; codegraph covers it)"
-  }
+# True when any of graphify's git hooks is installed (graphify hook install marks
+# its section with graphify-hook-start). Follows core.hooksPath.
+graphify_hooks_installed() {
+  local root=$1 dir h
+  dir=$(git -C "$root" rev-parse --path-format=absolute --git-path hooks 2>/dev/null) || return 1
+  for h in post-commit post-checkout post-merge post-rewrite; do
+    grep -qs 'graphify-hook-start' "$dir/$h" && return 0
+  done
+  return 1
 }
 
 cmd_setup() {
@@ -330,7 +337,14 @@ cmd_setup() {
   if [[ $USE_GRAPHIFY == 1 ]]; then have graphify || die "graphify missing (run: repo-intel install)"; fi
   ensure_gitignore "$root"
   if [[ $USE_CODEGRAPH == 1 && ! -d $root/.codegraph ]]; then (cd "$root" && codegraph init -y); fi
-  if [[ $USE_GRAPHIFY == 1 ]]; then (cd "$root" && graphify hook install); fi
+  if [[ $USE_GRAPHIFY == 1 ]]; then (cd "$root" && graphify hook install)
+  elif graphify_hooks_installed "$root"; then
+    # Otherwise every commit keeps rebuilding a graph nothing reads any more.
+    # graphify's uninstall keeps other content in the hook files.
+    have graphify || die "graphify's git hooks are still installed but graphify is not on PATH; remove the graphify sections from .git/hooks by hand"
+    (cd "$root" && graphify hook uninstall)
+    info "removed graphify's git hooks (tools=$TOOLS)"
+  fi
   cmd_build
   cmd_instructions
 }
@@ -375,10 +389,13 @@ cmd_config() {
   fi
   # Only names and URLs go in the file; API keys stay in the environment.
   # --backend replaces the whole llm section, --tools only the tools key; other keys stay.
-  jq --arg b "$backend" --arg m "$model" --arg u "$base_url" --arg t "$tools" '
+  # A failed write must not report success, and must leave the old file as it was.
+  if ! jq --arg b "$backend" --arg m "$model" --arg u "$base_url" --arg t "$tools" '
     (if $b != "" then .llm = ({backend: $b} + (if $m != "" then {model: $m} else {} end) + (if $u != "" then {base_url: $u} else {} end)) else . end)
-    | (if $t != "" then .tools = $t else . end)' <<<"$current" \
-    > "$target.tmp" && mv "$target.tmp" "$target"
+    | (if $t != "" then .tools = $t else . end)' <<<"$current" > "$target.tmp"; then
+    rm -f "$target.tmp"; die "could not write $target"
+  fi
+  mv "$target.tmp" "$target" || { rm -f "$target.tmp"; die "could not write $target"; }
   info "wrote $target"
 }
 
@@ -428,7 +445,6 @@ cmd_build() {
 
   [[ $USE_GRAPHIFY == 1 ]] || { info "graphify off (tools=$TOOLS), skipped"; return 0; }
   have graphify || die "graphify missing (run: repo-intel install)"
-  ensure_graphifyignore "$root"
   case ${backend:-code-only} in
     agent)
       info "backend=agent: code structure only here; run /graphify in your agent CLI for docs"
@@ -485,12 +501,16 @@ cmd_migrate_hooks() {
     info "note: hook-guard read (Read/Glob) is dropped, not replaced; the routing note in claude/CLAUDE.md covers searches"
   [[ $apply == 1 ]] || { info "dry run; re-run with --apply"; return 0; }
   backup="$settings.bak-repo-intel-$(date +%Y%m%d%H%M%S)"
-  cp "$settings" "$backup"
+  cp -p "$settings" "$backup" || die "could not back up $settings"
+  # The temp file starts as a copy so the rewrite keeps settings.json's mode (often 0600).
+  cp -p "$settings" "$settings.tmp" || die "could not write next to $settings"
   # Drop matching commands, then groups left empty, then events left empty.
-  jq --arg re "$replaced_hooks" '.hooks |= (
+  if ! jq --arg re "$replaced_hooks" '.hooks |= (
       map_values(map(.hooks |= map(select((.command // "") | test($re) | not))) | map(select(.hooks | length > 0)))
-      | with_entries(select(.value | length > 0)))' "$backup" > "$settings.tmp"
-  mv "$settings.tmp" "$settings"
+      | with_entries(select(.value | length > 0)))' "$backup" > "$settings.tmp"; then
+    rm -f "$settings.tmp"; die "could not rewrite $settings; it is unchanged"
+  fi
+  mv "$settings.tmp" "$settings" || { rm -f "$settings.tmp"; die "could not replace $settings; it is unchanged"; }
   info "removed; backup at $backup (undo: cp \"$backup\" \"$settings\")"
 }
 
@@ -523,8 +543,14 @@ instructions_block() { # has_codegraph(0/1) has_graphify(0/1)
   printf 'a change safe or code unused: use rg (or grep), not the graphs. They miss\n'
   printf 'dynamic dispatch, generated code and bodies wrapped in higher-order calls.\n'
   printf '\n'
-  printf 'Refresh when stale: `repo-intel build` if installed, else `codegraph sync`\n'
-  printf 'and `graphify update .`.\n'
+  if [[ $cg == 1 && $gf == 1 ]]; then
+    printf 'Refresh when stale: `repo-intel build` if installed, else `codegraph sync`\n'
+    printf 'and `graphify update .`.\n'
+  elif [[ $cg == 1 ]]; then
+    printf 'Refresh when stale: `repo-intel build` if installed, else `codegraph sync`.\n'
+  else
+    printf 'Refresh when stale: `repo-intel build` if installed, else `graphify update .`.\n'
+  fi
   printf '%s\n' "$instr_end"
 }
 
