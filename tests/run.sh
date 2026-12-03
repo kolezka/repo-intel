@@ -14,7 +14,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" CLAUDE_CONFIG_DIR="$work/home/.claude" TMPDIR="$work/tmp"
 mkdir -p "$HOME" "$CLAUDE_CONFIG_DIR" "$TMPDIR" "$work/fakebin"
-unset REPO_INTEL_BACKEND REPO_INTEL_MODEL
+unset REPO_INTEL_BACKEND REPO_INTEL_MODEL REPO_INTEL_TOOLS
+unset CLAUDE_PLUGIN_OPTION_BACKEND CLAUDE_PLUGIN_OPTION_MODEL CLAUDE_PLUGIN_OPTION_BASE_URL CLAUDE_PLUGIN_OPTION_TOOLS OLLAMA_HOST
 
 cat > "$work/fakebin/codegraph" <<EOF
 #!/bin/sh
@@ -50,6 +51,7 @@ if [ "\$1" = hook ]; then
   exit 0
 fi
 if [ "\$1" = extract ]; then
+  printf '%s\n' "\${OLLAMA_HOST-}" >> "$work/ollama-host.log"
   [ -f "$work/graphify.warn" ] && /bin/cat "$work/graphify.warn" >&2
   if [ ! -f "$work/graphify.no-graph" ]; then
     mkdir -p graphify-out
@@ -112,6 +114,10 @@ new_repo() {
   printf '%s' "$d"
 }
 
+profile_options() { # plugin options as JSON
+  jq -n --argjson options "$1" '{pluginConfigs: {"repo-intel@kolezka": {options: $options}}}' > "$CLAUDE_CONFIG_DIR/settings.json"
+}
+
 hook_json() { # cwd, extra fields as JSON
   jq -cn --arg cwd "$1" --argjson extra "${2:-{\}}" '{session_id: "s1", cwd: $cwd} + $extra'
 }
@@ -119,6 +125,9 @@ hook_json() { # cwd, extra fields as JSON
 run_hook() { # event, json
   printf '%s' "$2" | sh "$hook" "$1"
 }
+
+# An empty hook response means allow. jq -e alone can exit successfully on empty stdin.
+hook_assert() { jq -ne --argjson response "$out" "\$response | $1" >/dev/null 2>&1; }
 
 echo "hook"
 
@@ -129,59 +138,55 @@ jq -e '(.hooks | keys) == ["PreToolUse", "SessionStart"] and (.hooks.PreToolUse 
 check "hooks.json keeps the build guard as is and adds only the SessionStart link hook (no per-prompt or per-search hooks)" $? "got: $(jq -c . "$hooks_json")"
 
 both=$(new_repo both); mkdir -p "$both/.codegraph" "$both/graphify-out"; echo '{}' > "$both/graphify-out/graph.json"
-printf '{"llm":{"backend":"litellm"}}' > "$both/.repo-intel.json"
 for ev in session-start prompt pre-search; do
   out=$(run_hook "$ev" "$(hook_json "$both" '{"tool_name":"Bash","tool_input":{"command":"rg -n foo"},"prompt":"who calls parseConfig?"}')")
   check "hook prints nothing for the retired $ev event" "$([ -z "$out" ]; echo $?)" "got: $out"
 done
-rm -f "$both/.repo-intel.json"
-
 skill_full=$(hook_json "$both" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"."}}')
 out=$(run_hook pre-llm "$skill_full")
 check "pre-llm allows everything when no backend is set" "$([ -z "$out" ]; echo $?)" "got: $out"
 
-printf '{"llm":{"backend":"litellm","model":"deepseek-v4-flash"}}' > "$both/.repo-intel.json"
+export CLAUDE_PLUGIN_OPTION_BACKEND=litellm CLAUDE_PLUGIN_OPTION_MODEL=deepseek-v4-flash
 out=$(run_hook pre-llm "$skill_full")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | test("litellm/deepseek-v4-flash"))' >/dev/null
+hook_assert '.hookSpecificOutput.permissionDecision == "deny" and (.hookSpecificOutput.permissionDecisionReason | test("litellm/deepseek-v4-flash"))'
 check "pre-llm denies a /graphify build when a backend is set" $? "got: $out"
 
 out=$(run_hook pre-llm "$(hook_json "$both" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"query \"who owns auth\""}}')")
 check "pre-llm allows /graphify query" "$([ -z "$out" ]; echo $?)" "got: $out"
 
 out=$(run_hook pre-llm "$(hook_json "$both" '{"tool_name":"Agent","tool_input":{"prompt":"You are a graphify extraction subagent. Read the files"}}')")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null
+hook_assert '.hookSpecificOutput.permissionDecision == "deny"'
 check "pre-llm denies extraction subagents" $? "got: $out"
 
 out=$(run_hook pre-llm "$(hook_json "$both" '{"tool_name":"Agent","tool_input":{"prompt":"review this diff"}}')")
 check "pre-llm leaves other subagents alone" "$([ -z "$out" ]; echo $?)" "got: $out"
 
 out=$(REPO_INTEL_BACKEND=agent run_hook pre-llm "$skill_full")
-check "REPO_INTEL_BACKEND=agent overrides the repo config" "$([ -z "$out" ]; echo $?)" "got: $out"
+check "REPO_INTEL_BACKEND=agent overrides the hook options" "$([ -z "$out" ]; echo $?)" "got: $out"
 
 fresh=$(new_repo fresh)
-printf '{"llm":{"backend":"litellm"}}' > "$fresh/.repo-intel.json"
 out=$(run_hook pre-llm "$(hook_json "$fresh" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"."}}')")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1
+hook_assert '.hookSpecificOutput.permissionDecision == "deny"' 2>&1
 check "pre-llm denies the first build in a repo with no graph yet" $? "got: $out"
 
 mono=$(new_repo mono); mkdir -p "$mono/pkg/.codegraph"
-printf '{"llm":{"backend":"litellm"}}' > "$mono/.repo-intel.json"
 out=$(run_hook pre-llm "$(hook_json "$mono/pkg" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"."}}')")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1
-check "hook reads .repo-intel.json at the git root, not at the graph dir" $? "got: $out"
+hook_assert '.hookSpecificOutput.permissionDecision == "deny"' 2>&1
+check "hook uses plugin options in a nested graph directory" $? "got: $out"
 
 mkdir -p "$XDG_CONFIG_HOME/repo-intel"
 printf '{"llm":{"backend":"ollama","model":"qwen3"}}' > "$XDG_CONFIG_HOME/repo-intel/config.json"
-out=$(run_hook pre-llm "$(hook_json "$fresh" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"."}}')")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecisionReason | test("litellm") and (test("qwen3") | not)' >/dev/null 2>&1
-check "hook never mixes a repo backend with the user config's model" $? "got: $out"
+out=$(CLAUDE_PLUGIN_OPTION_MODEL= run_hook pre-llm "$(hook_json "$fresh" '{"tool_name":"Skill","tool_input":{"skill":"graphify","args":"."}}')")
+hook_assert '.hookSpecificOutput.permissionDecisionReason | test("litellm") and (test("qwen3") | not)'
+check "hook never mixes the option backend with the user config's model" $? "got: $out"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 
 out=$(run_hook pre-llm "$(hook_json "$both" '{"tool_name":"Agent","tool_input":{"prompt":"Debug why the hook denies prompts saying: You are a graphify extraction subagent."}}')")
 check "pre-llm only denies prompts that start as the extraction spec" "$([ -z "$out" ]; echo $?)" "got: $out"
 out=$(run_hook pre-llm "$(hook_json "$both" '{"tool_name":"Task","tool_input":{"prompt":"You are a graphify extraction subagent. Read"}}')")
-echo "$out" | jq -e '.hookSpecificOutput.permissionDecisionReason | test("backend agent")' >/dev/null 2>&1
+hook_assert '.hookSpecificOutput | .permissionDecision == "deny" and (.permissionDecisionReason | contains("/plugin configure") and contains("backend to agent"))'
 check "pre-llm covers the older Task tool name and names the opt-out" $? "got: $out"
+unset CLAUDE_PLUGIN_OPTION_BACKEND CLAUDE_PLUGIN_OPTION_MODEL
 
 ms() { perl -MTime::HiRes=time -e 'printf "%.0f", time*1000'; }
 payload=$(hook_json "$both" '{"tool_name":"Skill","tool_input":{"skill":"superpowers:brainstorming"}}')
@@ -458,56 +463,125 @@ check "hook never points the link at a plugin root with no claude/CLAUDE.md" \
   "$([ $rc = 0 ] && [ -z "$out" ] && [ "$(readlink "$stable")" = "$work/plugin-old/claude/CLAUDE.md" ]; echo $?)" "rc=$rc out: $out"
 cfg_reset
 
+echo "native configuration reader"
+mkdir -p "$work/native/bin" "$work/native/profile/plugins"
+printf '%s\n' '{"plugins":{"repo-intel@kolezka":[{"scope":"user"}]}}' > "$work/native/profile/plugins/installed_plugins.json"
+cat > "$work/native/bin/claude" <<'EOF'
+#!/bin/sh
+[ "$*" = 'plugin configure repo-intel@kolezka --json' ] || exit 2
+jq -n --arg m "$(cat "$CLAUDE_CONFIG_DIR/model")" '{inputs:{tools:"graphify",backend:"openai",model:$m,base_url:"http://fixture.invalid/v1"}}'
+EOF
+chmod +x "$work/native/bin/claude"
+for m in original "new model's literal \$HOME"; do
+  printf '%s' "$m" > "$work/native/profile/model"
+  out=$(CLAUDE_CONFIG_DIR="$work/native/profile" PATH="$work/native/bin:$PATH" "$cli" config --show); rc=$?
+  check "installed plugin reads live inputs with model $m" \
+    "$([ "$rc" = 0 ] && [ "$out" = "backend=openai model=$m base_url=http://fixture.invalid/v1 tools=graphify" ]; echo $?)" "rc=$rc got: $out"
+done
+
 echo "cli"
+
+jq -e '.userConfig | keys == ["backend", "base_url", "model", "tools"]' "$here/.claude-plugin/plugin.json" >/dev/null 2>&1
+check "plugin configuration exposes no credential options" $? "got: $(jq -c '.userConfig | keys' "$here/.claude-plugin/plugin.json" 2>/dev/null)"
 
 out=$("$cli" help 2>&1)
 check "help prints usage" "$(grep -q '^Usage: repo-intel' <<<"$out"; echo $?)" "got: $out"
 
 r=$(new_repo cfg)
-(cd "$r" && "$cli" config --backend litellm --model deepseek-v4-flash >/dev/null 2>&1)
-jq -e '.llm == {"backend":"litellm","model":"deepseek-v4-flash"}' "$r/.repo-intel.json" >/dev/null 2>&1
-check "config writes the repo backend" $? "got: $(cat "$r/.repo-intel.json" 2>/dev/null)"
-(cd "$r" && "$cli" config --global --backend ollama --model qwen3 >/dev/null 2>&1)
-jq -e '.llm.backend == "ollama"' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1
-check "config --global writes the user backend" $? "missing user config"
+profile_options '{"backend":"litellm","model":"deepseek-v4-flash"}'
+cp "$CLAUDE_CONFIG_DIR/settings.json" "$work/profile-before.json"
+printf '{"llm":{"backend":"agent"}}\n' > "$r/.repo-intel.json"
+cp "$r/.repo-intel.json" "$work/legacy-before.json"
+out=$(cd "$r" && "$cli" config --backend ollama --model qwen3 2>&1); rc=$?
+check "unscoped config write is rejected with plugin configure guidance and changes nothing" \
+  "$([ "$rc" != 0 ] && grep -q '/plugin configure' <<< "$out" && cmp -s "$work/profile-before.json" "$CLAUDE_CONFIG_DIR/settings.json" && cmp -s "$work/legacy-before.json" "$r/.repo-intel.json"; echo $?)" "rc=$rc out: $out"
+(cd "$r" && "$cli" config --global --backend ollama --model qwen3 >/dev/null 2>&1); rc=$?
+check "config --global writes the XDG backend" \
+  "$([ "$rc" = 0 ] && jq -e '.llm == {"backend":"ollama","model":"qwen3"}' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1; echo $?)" "rc=$rc missing or wrong user config"
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "repo config wins over user config" "$(grep -q 'backend=litellm' <<<"$out"; echo $?)" "got: $out"
+check "profile backend wins over global and legacy repo config" "$(grep -q 'backend=litellm' <<< "$out"; echo $?)" "got: $out"
+
+r_other=$(new_repo cfg-other)
+printf '{"tools":"codegraph","llm":{"backend":"ollama","model":"wrong"}}\n' > "$r_other/.repo-intel.json"
+cp "$r_other/.repo-intel.json" "$work/legacy-other-before.json"
+for repo in "$r" "$r_other"; do
+  out=$(cd "$repo" && "$cli" config --show 2>&1); rc=$?
+  check "legacy config is ignored in $repo" \
+    "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=both$' <<< "$out"; echo $?)" "rc=$rc out: $out"
+done
+check "different legacy files remain byte-for-byte unchanged" \
+  "$(cmp -s "$work/legacy-before.json" "$r/.repo-intel.json" && cmp -s "$work/legacy-other-before.json" "$r_other/.repo-intel.json"; echo $?)" "legacy files changed"
+r_empty=$(new_repo cfg-empty)
+cp "$XDG_CONFIG_HOME/repo-intel/config.json" "$work/global-before.json"
+for args in '--backend ollama' '--tools codegraph' '--model x' '--base-url http://example.invalid'; do
+  # Deliberate word splitting supplies the CLI options in each case.
+  out=$(cd "$r_empty" && "$cli" config $args 2>&1); rc=$?
+  check "unscoped config $args rejects without creating repo config" \
+    "$([ "$rc" != 0 ] && grep -q '/plugin configure' <<< "$out" && [ ! -e "$r_empty/.repo-intel.json" ] && cmp -s "$work/profile-before.json" "$CLAUDE_CONFIG_DIR/settings.json" && cmp -s "$work/global-before.json" "$XDG_CONFIG_HOME/repo-intel/config.json"; echo $?)" "rc=$rc out: $out"
+done
 
 rm -f "$work/graphify.log"
-(cd "$r" && "$cli" build >/dev/null 2>&1)
-grep -qx 'extract . --backend litellm --model deepseek-v4-flash' "$work/graphify.log" 2>/dev/null
-check "build passes the configured backend to graphify extract" $? "got: $(cat "$work/graphify.log" 2>/dev/null)"
+(cd "$r" && "$cli" build >/dev/null 2>&1); rc=$?
+check "build passes the profile backend and model to graphify extract" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --backend litellm --model deepseek-v4-flash' "$work/graphify.log"; echo $?)" "rc=$rc got: $(cat "$work/graphify.log" 2>/dev/null)"
+rm -f "$work/graphify.log"
+(cd "$r_other" && "$cli" build >/dev/null 2>&1); rc=$?
+check "build ignores another repo's legacy options and preserves both files" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --backend litellm --model deepseek-v4-flash' "$work/graphify.log" && cmp -s "$work/legacy-before.json" "$r/.repo-intel.json" && cmp -s "$work/legacy-other-before.json" "$r_other/.repo-intel.json"; echo $?)" "rc=$rc argv: $(cat "$work/graphify.log" 2>/dev/null)"
 
-rm -f "$work/graphify.log" "$XDG_CONFIG_HOME/repo-intel/config.json"
+printf '%s\n' '{"pluginConfigs":{"repo-intel@other":{"options":{"backend":"ollama","model":"wrong","tools":"codegraph"}},"repo-intel@kolezka":{"options":{"backend":"litellm","model":"deepseek-v4-flash"}}}}' > "$CLAUDE_CONFIG_DIR/settings.json"
+mkdir -p "$work/other-profile"
+printf '%s\n' '{"pluginConfigs":{"repo-intel@kolezka":{"options":{"backend":"agent","tools":"graphify"}}}}' > "$work/other-profile/settings.json"
+out=$(cd "$r" && "$cli" config --show 2>&1); rc=$?
+check "selected marketplace entry wins over unrelated entry and profile" \
+  "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=both$' <<< "$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$r" && CLAUDE_CONFIG_DIR="$work/other-profile" "$cli" config --show 2>&1); rc=$?
+check "CLAUDE_CONFIG_DIR selects a different profile" \
+  "$([ "$rc" = 0 ] && grep -q 'backend=agent' <<< "$out" && grep -q ' tools=graphify$' <<< "$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$r" && unset CLAUDE_CONFIG_DIR && "$cli" config --show 2>&1); rc=$?
+check "unset CLAUDE_CONFIG_DIR defaults to HOME profile" \
+  "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out"; echo $?)" "rc=$rc out: $out"
+
+rm -f "$work/graphify.log" "$XDG_CONFIG_HOME/repo-intel/config.json" "$CLAUDE_CONFIG_DIR/settings.json"
 r2=$(new_repo nocfg)
-(cd "$r2" && "$cli" build >/dev/null 2>&1)
-grep -qx 'extract . --code-only' "$work/graphify.log" 2>/dev/null
-check "build without a backend never calls an LLM" $? "got: $(cat "$work/graphify.log" 2>/dev/null)"
-
+(cd "$r2" && "$cli" build >/dev/null 2>&1); rc=$?
+check "build without a backend never calls an LLM" "$([ "$rc" = 0 ] && grep -qx 'extract . --code-only' "$work/graphify.log"; echo $?)" "rc=$rc got: $(cat "$work/graphify.log" 2>/dev/null)"
 check "code-only build writes no build marker" "$([ ! -e "$r2/graphify-out/.repo-intel-built" ]; echo $?)" "marker written for a code-only build"
 
 r3=$(new_repo mixed)
-printf '{"llm":{"backend":"litellm"}}' > "$r3/.repo-intel.json"
-printf '{"llm":{"backend":"ollama","model":"qwen3","base_url":"http://x"}}' > "$XDG_CONFIG_HOME/repo-intel/config.json"
-rm -f "$work/graphify.log"
-(cd "$r3" && "$cli" build >/dev/null 2>&1)
-grep -qx 'extract . --backend litellm' "$work/graphify.log" 2>/dev/null
-check "build takes model from the same config as the backend" $? "got: $(cat "$work/graphify.log" 2>/dev/null)"
-rm -f "$work/graphify.log"
-printf '{"llm":{"backend":"litellm","model":"deepseek-v4-flash"}}' > "$r3/.repo-intel.json"
-(cd "$r3" && REPO_INTEL_BACKEND=ollama "$cli" build >/dev/null 2>&1)
-grep -qx 'extract . --max-concurrency 1 --backend ollama' "$work/graphify.log" 2>/dev/null
-check "an env backend ignores the file's model" $? "got: $(cat "$work/graphify.log" 2>/dev/null)"
+profile_options '{"backend":"litellm"}'
+printf '{"llm":{"backend":"ollama","model":"qwen3","base_url":"http://global.invalid"}}' > "$XDG_CONFIG_HOME/repo-intel/config.json"
+rm -f "$work/graphify.log" "$work/ollama-host.log"
+(cd "$r3" && "$cli" build >/dev/null 2>&1); rc=$?
+check "profile backend does not inherit global model or base URL" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --backend litellm' "$work/graphify.log" && grep -qx '' "$work/ollama-host.log"; echo $?)" "rc=$rc argv: $(cat "$work/graphify.log" 2>/dev/null) host: $(cat "$work/ollama-host.log" 2>/dev/null)"
+profile_options '{"backend":"litellm","model":"deepseek-v4-flash","base_url":"http://profile.invalid"}'
+rm -f "$work/graphify.log" "$work/ollama-host.log"
+(cd "$r3" && REPO_INTEL_BACKEND=ollama "$cli" build >/dev/null 2>&1); rc=$?
+check "env backend ignores profile model and base URL" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --max-concurrency 1 --backend ollama' "$work/graphify.log" && grep -qx '' "$work/ollama-host.log"; echo $?)" "rc=$rc argv: $(cat "$work/graphify.log" 2>/dev/null) host: $(cat "$work/ollama-host.log" 2>/dev/null)"
+rm -f "$work/graphify.log" "$work/ollama-host.log"
+out=$(cd "$r3" && REPO_INTEL_BACKEND=ollama REPO_INTEL_MODEL=env-model "$cli" config --show 2>&1); rc=$?
+check "config --show reports the env backend and model without a profile URL" \
+  "$([ "$rc" = 0 ] && grep -q 'backend=ollama' <<< "$out" && grep -q 'model=env-model' <<< "$out" && grep -q 'base_url= ' <<< "$out"; echo $?)" "rc=$rc out: $out"
+(cd "$r3" && REPO_INTEL_BACKEND=ollama REPO_INTEL_MODEL=env-model OLLAMA_HOST=http://native.invalid:11434 "$cli" build >/dev/null 2>&1); rc=$?
+check "env backend leaves the native OLLAMA_HOST available to graphify" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --max-concurrency 1 --backend ollama --model env-model' "$work/graphify.log" && grep -qxF 'http://native.invalid:11434' "$work/ollama-host.log"; echo $?)" "rc=$rc argv: $(cat "$work/graphify.log" 2>/dev/null) host: $(cat "$work/ollama-host.log" 2>/dev/null)"
+printf '%s\n' '{"pluginConfigs":{"repo-intel@other":{"options":{"backend":"litellm","model":"wrong"}}}}' > "$CLAUDE_CONFIG_DIR/settings.json"
+out=$(cd "$r3" && "$cli" config --show 2>&1); rc=$?
+check "unrelated marketplace entry does not mask global backend" \
+  "$([ "$rc" = 0 ] && grep -q 'backend=ollama' <<< "$out" && grep -q 'model=qwen3' <<< "$out" && grep -q 'base_url=http://global.invalid' <<< "$out"; echo $?)" "rc=$rc out: $out"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 
-rm -f "$work/graphify.log"
-printf '{"llm":{"backend":"ollama","model":"qwen3"}}' > "$r2/.repo-intel.json"
-(cd "$r2" && "$cli" build --full >/dev/null 2>&1)
-grep -qx 'extract . --force --max-concurrency 1 --backend ollama --model qwen3' "$work/graphify.log" 2>/dev/null
-check "build throttles ollama and --full forces a rescan" $? "got: $(cat "$work/graphify.log" 2>/dev/null)"
+profile_options '{"backend":"ollama","model":"qwen3","base_url":"http://profile.invalid:11434"}'
+rm -f "$work/graphify.log" "$work/ollama-host.log"
+(cd "$r2" && "$cli" build --full >/dev/null 2>&1); rc=$?
+check "build throttles ollama, forwards its URL and --full forces a rescan" \
+  "$([ "$rc" = 0 ] && grep -qx 'extract . --force --max-concurrency 1 --backend ollama --model qwen3' "$work/graphify.log" && grep -qxF 'http://profile.invalid:11434' "$work/ollama-host.log"; echo $?)" "rc=$rc argv: $(cat "$work/graphify.log" 2>/dev/null) host: $(cat "$work/ollama-host.log" 2>/dev/null)"
 git -C "$r2" rev-parse HEAD > "$work/head"
 cmp -s "$work/head" "$r2/graphify-out/.repo-intel-built"
 check "build records the commit it was built from" $? "missing or wrong $r2/graphify-out/.repo-intel-built"
+rm -f "$CLAUDE_CONFIG_DIR/settings.json"
 
 # graphify indexes Svelte itself, so build must not hide .svelte files from it.
 svelte1=$(new_repo svelte1); mkdir -p "$svelte1/src"
@@ -1228,62 +1302,75 @@ echo "tools"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 r=$(new_repo tools-cfg)
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "tools defaults to both" "$(grep -q ' tools=both$' <<<"$out"; echo $?)" "got: $out"
-(cd "$r" && "$cli" config --backend litellm --model m1 >/dev/null 2>&1)
-(cd "$r" && "$cli" config --tools codegraph >/dev/null 2>&1)
-jq -e '. == {"llm":{"backend":"litellm","model":"m1"},"tools":"codegraph"}' "$r/.repo-intel.json" >/dev/null 2>&1
-check "config --tools sets tools and keeps the llm section" $? "got: $(cat "$r/.repo-intel.json")"
-(cd "$r" && "$cli" config --backend ollama >/dev/null 2>&1)
-jq -e '. == {"llm":{"backend":"ollama"},"tools":"codegraph"}' "$r/.repo-intel.json" >/dev/null 2>&1
-check "config --backend replaces llm and keeps tools" $? "got: $(cat "$r/.repo-intel.json")"
-cp "$r/.repo-intel.json" "$work/tools-before.json"
-out=$(cd "$r" && "$cli" config --tools codgraph 2>&1); rc=$?
-check "config --tools rejects an unknown value and writes nothing" \
-  "$([ $rc != 0 ] && cmp -s "$work/tools-before.json" "$r/.repo-intel.json"; echo $?)" "rc=$rc out: $out"
-out=$(cd "$r" && "$cli" config --model x 2>&1); rc=$?
-check "config --model without --backend is refused" "$([ $rc != 0 ]; echo $?)" "rc=$rc out: $out"
-ro=$(new_repo config-readonly)
-printf '{"tools":"both"}\n' > "$ro/.repo-intel.json"; cp "$ro/.repo-intel.json" "$work/ro-before.json"
+check "tools defaults to both" "$(grep -q ' tools=both$' <<< "$out"; echo $?)" "got: $out"
+(cd "$r" && "$cli" config --global --backend litellm --model m1 >/dev/null 2>&1)
+(cd "$r" && "$cli" config --global --tools codegraph >/dev/null 2>&1)
+jq -e '. == {"llm":{"backend":"litellm","model":"m1"},"tools":"codegraph"}' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1
+check "global tools write keeps the llm section" $? "got: $(cat "$XDG_CONFIG_HOME/repo-intel/config.json" 2>/dev/null)"
+(cd "$r" && "$cli" config --global --backend ollama >/dev/null 2>&1)
+jq -e '. == {"llm":{"backend":"ollama"},"tools":"codegraph"}' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1
+check "global backend write replaces llm and keeps tools" $? "got: $(cat "$XDG_CONFIG_HOME/repo-intel/config.json" 2>/dev/null)"
+cp "$XDG_CONFIG_HOME/repo-intel/config.json" "$work/tools-before.json"
+out=$(cd "$r" && "$cli" config --global --tools codgraph 2>&1); rc=$?
+check "global config rejects an unknown tools value and writes nothing" \
+  "$([ $rc != 0 ] && cmp -s "$work/tools-before.json" "$XDG_CONFIG_HOME/repo-intel/config.json"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$r" && "$cli" config --global --model x 2>&1); rc=$?
+check "global config --model without --backend is refused" "$([ $rc != 0 ]; echo $?)" "rc=$rc out: $out"
+# --global is the remaining write path; an unscoped write is refused before reaching disk.
+ro="$work/readonly-config/repo-intel"
+mkdir -p "$ro"
+printf '{"tools":"both"}\n' > "$ro/config.json"; cp "$ro/config.json" "$work/ro-before.json"
 chmod 555 "$ro"
 if [ -w "$ro" ]; then
   echo "  skip  directory stays writable (running as root?); skipping the failed-write test"
 else
-  out=$(cd "$ro" && "$cli" config --tools codegraph 2>&1); rc=$?
-  check "config fails, and does not claim it wrote, when the file cannot be written" \
-    "$([ $rc != 0 ] && ! grep -q 'wrote' <<<"$out" && cmp -s "$work/ro-before.json" "$ro/.repo-intel.json"; echo $?)" "rc=$rc out: $out"
+  out=$(XDG_CONFIG_HOME="$work/readonly-config" "$cli" config --global --tools codegraph 2>&1); rc=$?
+  check "global config reports a failed write and preserves the previous file" \
+    "$([ $rc != 0 ] && grep -qF "could not write $ro/config.json" <<<"$out" && ! grep -q 'wrote' <<<"$out" && cmp -s "$work/ro-before.json" "$ro/config.json"; echo $?)" "rc=$rc out: $out"
 fi
 chmod 755 "$ro"
+profile_options '{"tools":"codegraph","backend":"litellm","model":"m1"}'
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "config --show reports the repo tools" "$(grep -q ' tools=codegraph$' <<<"$out"; echo $?)" "got: $out"
+check "config --show reports profile tools" "$(grep -q ' tools=codegraph$' <<< "$out"; echo $?)" "got: $out"
 out=$(cd "$r" && REPO_INTEL_TOOLS=graphify "$cli" config --show 2>&1)
-check "REPO_INTEL_TOOLS overrides the config file" "$(grep -q ' tools=graphify$' <<<"$out"; echo $?)" "got: $out"
+check "REPO_INTEL_TOOLS overrides the profile" "$(grep -q ' tools=graphify$' <<< "$out"; echo $?)" "got: $out"
 
 ru=$(new_repo tools-user)
-printf '{"llm":{"backend":"litellm"}}' > "$ru/.repo-intel.json"
-mkdir -p "$XDG_CONFIG_HOME/repo-intel"
 printf '{"tools":"graphify"}' > "$XDG_CONFIG_HOME/repo-intel/config.json"
-out=$(cd "$ru" && "$cli" config --show 2>&1)
-check "tools falls back to the user config when the repo config has none" "$(grep -q ' tools=graphify$' <<<"$out"; echo $?)" "got: $out"
+for value in absent empty inherit; do
+  case "$value" in
+    absent) profile_options '{"backend":"litellm"}' ;;
+    empty) profile_options '{"backend":"litellm","tools":""}' ;;
+    inherit) profile_options '{"backend":"litellm","tools":"inherit"}' ;;
+  esac
+  out=$(cd "$ru" && "$cli" config --show 2>&1)
+  check "profile tools $value falls back to XDG independently of backend" \
+    "$(grep -q ' tools=graphify$' <<< "$out" && grep -q 'backend=litellm' <<< "$out"; echo $?)" "got: $out"
+done
+profile_options '{"tools":"codegraph"}'
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "repo tools win over user tools" "$(grep -q ' tools=codegraph$' <<<"$out"; echo $?)" "got: $out"
+check "profile tools win over global tools" "$(grep -q ' tools=codegraph$' <<< "$out"; echo $?)" "got: $out"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
+profile_options '{"tools":"inherit"}'
+out=$(cd "$r" && "$cli" config --show 2>&1)
+check "inherit without global tools defaults to both" "$(grep -q ' tools=both$' <<< "$out"; echo $?)" "got: $out"
 
 rm -f "$work/graphify.log" "$work/codegraph.log"
-printf '{"tools":"codegraph"}' > "$r/.repo-intel.json"
+profile_options '{"tools":"codegraph"}'
 out=$(cd "$r" && "$cli" build 2>&1); rc=$?
 check "tools=codegraph: build runs codegraph only and succeeds" \
   "$([ $rc = 0 ] && [ -s "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ] && [ ! -e "$r/graphify-out" ]; echo $?)" \
   "rc=$rc out: $out; graphify log: $(cat "$work/graphify.log" 2>/dev/null)"
 
 rm -f "$work/graphify.log" "$work/codegraph.log"
-printf '{"tools":"graphify"}' > "$r/.repo-intel.json"
+profile_options '{"tools":"graphify"}'
 out=$(cd "$r" && "$cli" build 2>&1); rc=$?
 check "tools=graphify: build runs graphify only and succeeds" \
   "$([ $rc = 0 ] && [ ! -e "$work/codegraph.log" ] && grep -qx 'extract . --code-only' "$work/graphify.log"; echo $?)" \
   "rc=$rc out: $out; codegraph log: $(cat "$work/codegraph.log" 2>/dev/null)"
 
 rm -f "$work/graphify.log" "$work/codegraph.log"
-printf '{"tools":"graphfy"}' > "$r/.repo-intel.json"
+profile_options '{"tools":"graphfy"}'
 out=$(cd "$r" && "$cli" build 2>&1); rc=$?
 check "an unknown tools value fails the build before running anything" \
   "$([ $rc != 0 ] && grep -q 'tools must be' <<<"$out" && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ]; echo $?)" \
@@ -1292,7 +1379,7 @@ check "an unknown tools value fails the build before running anything" \
 mkdir -p "$work/bin-nocg"
 ln -sf "$work/fakebin/graphify" "$work/bin-nocg/graphify"
 ln -sf "$(command -v jq)" "$work/bin-nocg/jq"
-printf '{"tools":"codegraph"}' > "$r/.repo-intel.json"
+profile_options '{"tools":"codegraph"}'
 out=$(cd "$r" && PATH="$work/bin-nocg:/usr/bin:/bin" "$cli" build 2>&1); rc=$?
 check "tools=codegraph with codegraph missing fails the build instead of doing nothing" \
   "$([ $rc != 0 ] && grep -q 'codegraph missing' <<<"$out"; echo $?)" "rc=$rc out: $out"
@@ -1310,14 +1397,13 @@ check "instructions leave the off tool out even when its graph is on disk" \
   "$(grep -q 'use codegraph' "$r/AGENTS.md" && ! grep -q 'use graphify' "$r/AGENTS.md"; echo $?)" "got: $(cat "$r/AGENTS.md" 2>/dev/null)"
 check "instructions never tell agents to run the off tool, not even to refresh" \
   "$(grep -q 'Refresh when stale' "$r/AGENTS.md" && ! grep -q 'graphify' "$r/AGENTS.md"; echo $?)" "got: $(cat "$r/AGENTS.md" 2>/dev/null)"
-printf '{"tools":"graphify"}' > "$r/.repo-intel.json"
+profile_options '{"tools":"graphify"}'
 (cd "$r" && "$cli" instructions >/dev/null 2>&1)
 check "tools=graphify: the refresh line names only graphify" \
   "$(grep -q 'Refresh when stale.*graphify update' "$r/AGENTS.md" && ! grep -q 'codegraph' "$r/AGENTS.md"; echo $?)" "got: $(cat "$r/AGENTS.md" 2>/dev/null)"
-printf '{"tools":"codegraph"}' > "$r/.repo-intel.json"
 
 rs=$(new_repo tools-setup)
-printf '{"tools":"codegraph"}' > "$rs/.repo-intel.json"
+profile_options '{"tools":"codegraph"}'
 rm -f "$work/graphify.log" "$work/codegraph.log"
 out=$(cd "$rs" && "$cli" setup 2>&1); rc=$?
 check "tools=codegraph: setup skips graphify hooks and its .gitignore entry" \
@@ -1326,10 +1412,11 @@ check "tools=codegraph: setup skips graphify hooks and its .gitignore entry" \
 
 # Turning graphify off after it was set up: its git hooks must not keep rebuilding.
 rh=$(new_repo tools-switch)
+profile_options '{"tools":"both"}'
 (cd "$rh" && "$cli" setup >/dev/null 2>&1)
 check "test setup: setup with tools=both installs graphify's post-commit hook" \
   "$(grep -qs graphify-hook-start "$rh/.git/hooks/post-commit"; echo $?)" "hooks: $(ls "$rh/.git/hooks" 2>&1)"
-printf '{"tools":"codegraph"}' > "$rh/.repo-intel.json"
+profile_options '{"tools":"codegraph"}'
 out=$(cd "$rh" && "$cli" doctor 2>&1)
 check "doctor flags graphify hooks left installed after tools turned graphify off" \
   "$(grep -qE '^  graphify-hooks +still installed' <<<"$out"; echo $?)" "got: $out"

@@ -6,6 +6,30 @@
     "name": "Mariusz Rakus"
   },
   "repository": "https://github.com/kolezka/repo-intel",
+  "userConfig": {
+    "tools": {
+      "type": "string",
+      "title": "Graph tools",
+      "description": "Tools used in this profile. Inherit uses the machine-wide setting, or both tools if unset.",
+      "options": ["inherit", "both", "codegraph", "graphify"],
+      "default": "inherit"
+    },
+    "backend": {
+      "type": "string",
+      "title": "Graphify backend",
+      "description": "A graphify backend or provider name. Use code-only for no LLM, or agent to allow agent-driven extraction."
+    },
+    "model": {
+      "type": "string",
+      "title": "Model",
+      "description": "Optional model for the backend selected above. Leave blank to use that backend's default."
+    },
+    "base_url": {
+      "type": "string",
+      "title": "Base URL",
+      "description": "Optional endpoint for openai, claude or ollama. Do not include an API key."
+    }
+  },
   "keywords": [
     "codegraph",
     "graphify",

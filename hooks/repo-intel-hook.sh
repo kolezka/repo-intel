@@ -12,11 +12,11 @@ command -v jq >/dev/null 2>&1 || exit 0
 # One jq call for every field. Fields are joined with the ASCII unit separator (a
 # non-whitespace IFS keeps empty fields); newlines become ";" so the prompt stays on one line.
 fields=$(printf '%s' "$input" | jq -r '[
-  .cwd, .tool_name, .tool_input.skill, .tool_input.args, .tool_input.prompt
+  .tool_name, .tool_input.skill, .tool_input.args, .tool_input.prompt
 ] | map((. // "") | tostring | gsub("[\r\n]"; ";") | gsub("\u001f"; " ")) | join("\u001f")' 2>/dev/null) || exit 0
 
 us=$(printf '\037')
-IFS=$us read -r cwd tool_name skill_name skill_args agent_prompt <<EOF
+IFS=$us read -r tool_name skill_name skill_args agent_prompt <<EOF
 $fields
 EOF
 
@@ -38,32 +38,18 @@ Agent|Task)
 *) exit 0 ;;
 esac
 
-[ -n "$cwd" ] || cwd=$PWD
-# Git root, stopping at $HOME.
-git_root=""
-d=$cwd
-while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "$HOME" ]; do
-  if [ -e "$d/.git" ]; then git_root=$d; break; fi
-  d=$(dirname "$d")
-done
-
-# Backend and model come from one source: env, else the first config file that
-# names a backend (repo root, then user). An unreadable file is skipped.
-backend=""; model=""
-if [ -n "${REPO_INTEL_BACKEND:-}" ]; then
-  backend=$REPO_INTEL_BACKEND; model=${REPO_INTEL_MODEL:-}
-else
-  for f in ${git_root:+"$git_root/.repo-intel.json"} "${XDG_CONFIG_HOME:-$HOME/.config}/repo-intel/config.json"; do
-    [ -f "$f" ] || continue
-    pair=$(jq -r '"\(.llm.backend // "")\u001f\(.llm.model // "")"' "$f" 2>/dev/null) || continue
-    IFS=$us read -r b m <<EOF
-$pair
-EOF
-    if [ -n "$b" ]; then backend=$b; model=${REPO_INTEL_MODEL:-$m}; break; fi
-  done
-fi
+# Profile options come natively from Claude (/plugin configure), the same values the
+# CLI reads. The shared helper applies the same precedence; no repository file is read.
+. "$(dirname "$0")/../lib/repo-intel-config.sh" 2>/dev/null || exit 0
+RI_P_TOOLS=${CLAUDE_PLUGIN_OPTION_TOOLS:-} RI_P_BACKEND=${CLAUDE_PLUGIN_OPTION_BACKEND:-}
+RI_P_MODEL=${CLAUDE_PLUGIN_OPTION_MODEL:-} RI_P_BASE_URL=${CLAUDE_PLUGIN_OPTION_BASE_URL:-}
+RI_P_SRC="plugin options"
+note=""
+# An invalid value still names a non-agent backend; deny and say why rather than let subagents run.
+ri_resolve_llm || note=" Config problem: $RI_ERR."
+backend=$RI_BACKEND; model=$RI_MODEL
 [ -n "$backend" ] && [ "$backend" != agent ] || exit 0
 
-reason="repo-intel: graphify semantic extraction here runs on the ${backend}${model:+/$model} backend, not on agent subagents. Run \`repo-intel build\` (Bash) instead. Graph reads stay allowed: \`graphify query|path|explain\`. To build with subagents on purpose, the user can run \`repo-intel config --backend agent\`."
+reason="repo-intel: graphify semantic extraction here runs on the ${backend}${model:+/$model} backend, not on agent subagents. Run \`repo-intel build\` (Bash) instead. Graph reads stay allowed: \`graphify query|path|explain\`. To build with subagents on purpose, the user can set backend to agent with \`/plugin configure\` (plugin repo-intel).${note}"
 jq -cn --arg r "$reason" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
 exit 0

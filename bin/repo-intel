@@ -15,14 +15,15 @@ Usage: repo-intel <command> [options]
                              link at ${CLAUDE_CONFIG_DIR:-~/.claude}/repo-intel/CLAUDE.md
   setup                      In the current git repo: index codegraph, add .gitignore
                              entries, install graphify git hooks, then build
-  config [--global] [--backend B [--model M] [--base-url URL]] [--tools T]
-                             Choose the LLM backend for graphify semantic extraction.
+  config --global [--backend B [--model M] [--base-url URL]] [--tools T]
+                             Write the machine-wide fallback. The primary place for
+                             these settings is `/plugin configure` (plugin repo-intel),
+                             once per Claude profile; per-repository config is gone.
                              B: a graphify provider (see `graphify provider list`),
                              ollama, openai, claude, gemini, deepseek, kimi,
                              code-only (no LLM), or agent (current agent CLI subagents)
-                             T: which tools this repo uses: codegraph, graphify or
-                             both (the default). install, setup, build, doctor and
-                             instructions skip the one that is off
+                             T: codegraph, graphify or both (the default). install,
+                             setup, build, doctor and instructions skip the one that is off
   config --show              Print the effective config
   build [--full] [--strict]
                              Refresh codegraph and graphify using the configured backend.
@@ -56,47 +57,65 @@ stable_claude_md() {
 plugin_root=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
 plugin_claude_md="$plugin_root/claude/CLAUDE.md"
 
-# Sets BACKEND, MODEL and BASE_URL from one source, same rule as the hook:
-# env, else the first config file that names a backend (repo root, then user).
-resolve_llm() {
-  local root=${1:-} f
-  BACKEND="" MODEL="" BASE_URL=""
-  if [[ -n ${REPO_INTEL_BACKEND:-} ]]; then
-    BACKEND=$REPO_INTEL_BACKEND MODEL=${REPO_INTEL_MODEL:-}
+# shellcheck source=../lib/repo-intel-config.sh
+. "$plugin_root/lib/repo-intel-config.sh"
+
+# The ID this copy is installed under. A copy in the plugin cache knows its marketplace
+# from its path; a standalone copy uses whichever documented ID the selected profile
+# enables or configures (canonical first). Only one entry is read, never a mix of two.
+plugin_id_from_path() {
+  local mkt
+  case $plugin_root in
+    */plugins/cache/*/repo-intel/*) mkt=${plugin_root%/repo-intel/*}; printf 'repo-intel@%s' "${mkt##*/}" ;;
+  esac
+}
+
+# Read on demand: /plugin configure reloads plugins, but does not refresh SessionStart exports.
+profile_loaded=0
+load_profile() {
+  local settings id options registry configured row
+  [[ $profile_loaded == 0 ]] || return 0
+  profile_loaded=1
+  RI_P_TOOLS='' RI_P_BACKEND='' RI_P_MODEL='' RI_P_BASE_URL='' RI_P_SRC=''
+  settings=$(settings_file)
+  id=$(plugin_id_from_path)
+  if [[ -z $id && -f $settings ]]; then
+    id=$(jq -r '["repo-intel@kolezka", "repo-intel@repo-intel"] as $ids |
+      (first($ids[] as $id | select(.enabledPlugins[$id] == true) | $id) //
+       first($ids[] as $id | select(.pluginConfigs[$id] != null) | $id) // $ids[0])' "$settings") || die "cannot read $settings"
+  fi
+  id=${id:-repo-intel@kolezka}
+  registry=${settings%/*}/plugins/installed_plugins.json
+  if [[ -f $registry ]] && have claude && jq -e --arg id "$id" '.plugins[$id] | length > 0' "$registry" >/dev/null; then
+    configured=$(claude plugin configure "$id" --json) || die "cannot read plugin options for $id"
+    options=$(jq -ce '.inputs | objects' <<<"$configured") || die "Claude returned no plugin options for $id"
+  elif [[ -f $settings ]]; then
+    # Standalone CLI, including machines without the Claude executable.
+    options=$(jq -c --arg id "$id" '.pluginConfigs[$id].options // {}' "$settings") || die "cannot read $settings"
+  else
     return 0
   fi
-  for f in ${root:+"$root/.repo-intel.json"} "$(user_config)"; do
-    [[ -f $f ]] || continue
-    jq -e . "$f" >/dev/null 2>&1 || die "$f is not valid JSON"
-    BACKEND=$(jq -r '.llm.backend // empty' "$f")
-    if [[ -n $BACKEND ]]; then
-      MODEL=${REPO_INTEL_MODEL:-$(jq -r '.llm.model // empty' "$f")}
-      BASE_URL=$(jq -r '.llm.base_url // empty' "$f")
-      return 0
-    fi
-  done
-  return 0
+  row=$(jq -r '[.tools, .backend, .model, .base_url] | map((. // "") | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' <<<"$options") || die "invalid plugin options for $id"
+  IFS=$ri_us read -r RI_P_TOOLS RI_P_BACKEND RI_P_MODEL RI_P_BASE_URL <<<"$row"
+  RI_P_SRC="plugin options ($id)"
+}
+
+# Sets BACKEND, MODEL and BASE_URL from one group, same rule as the build guard hook.
+resolve_llm() {
+  load_profile
+  ri_resolve_llm || die "$RI_ERR"
+  BACKEND=$RI_BACKEND MODEL=$RI_MODEL BASE_URL=$RI_BASE_URL
 }
 
 tools_values='codegraph, graphify or both'
 valid_tools() { [[ $1 == codegraph || $1 == graphify || $1 == both ]]; }
 
-# Sets TOOLS, USE_CODEGRAPH and USE_GRAPHIFY: env, else the first config file
-# that sets .tools (repo root, then user), else both. An unknown value is fatal,
-# so a typo never silently turns a tool off.
+# Sets TOOLS, USE_CODEGRAPH and USE_GRAPHIFY. An unknown value is fatal, so a typo never
+# silently turns a tool off.
 resolve_tools() {
-  local root=${1:-} f src=REPO_INTEL_TOOLS
-  TOOLS=${REPO_INTEL_TOOLS:-}
-  if [[ -z $TOOLS ]]; then
-    for f in ${root:+"$root/.repo-intel.json"} "$(user_config)"; do
-      [[ -f $f ]] || continue
-      jq -e . "$f" >/dev/null 2>&1 || die "$f is not valid JSON"
-      TOOLS=$(jq -r '.tools // empty' "$f")
-      [[ -n $TOOLS ]] && { src=$f; break; }
-    done
-  fi
-  TOOLS=${TOOLS:-both}
-  valid_tools "$TOOLS" || die "tools must be $tools_values (got \"$TOOLS\" from $src)"
+  load_profile
+  ri_resolve_tools || die "$RI_ERR"
+  TOOLS=$RI_TOOLS
   USE_CODEGRAPH=0 USE_GRAPHIFY=0
   [[ $TOOLS == graphify ]] || USE_CODEGRAPH=1
   [[ $TOOLS == codegraph ]] || USE_GRAPHIFY=1
@@ -110,7 +129,7 @@ replaced_hooks='^[[:space:]]*((npx|uvx|bunx|pnpx)([[:space:]]+-[^[:space:]]+)*[[
 cmd_doctor() {
   local ok=0 root settings dup t imported stable link_target used
   root=$(git rev-parse --show-toplevel 2>/dev/null || true)
-  resolve_tools "$root"
+  resolve_tools
   for t in jq git graphify codegraph; do
     used=1
     [[ $t == codegraph ]] && used=$USE_CODEGRAPH
@@ -144,8 +163,8 @@ cmd_doctor() {
     instructions_status "$root" "$has_cg" "$has_gf"
     printf '  %-15s %s\n' instructions "$INSTR_STATUS"
   fi
-  resolve_llm "$root"
-  printf '  %-15s %s\n' backend "${BACKEND:-unset (build indexes code only)}${MODEL:+ / $MODEL}"
+  resolve_llm
+  printf '  %-15s %s\n' backend "${BACKEND:-unset (build indexes code only; set with /plugin configure, plugin repo-intel)}${MODEL:+ / $MODEL}"
   settings=$(settings_file)
   if [[ -f $settings ]]; then
     dup=$(jq -r --arg re "$replaced_hooks" '[.hooks // {} | .[][]? | .hooks[]?.command // empty
@@ -253,7 +272,7 @@ cmd_install() {
   # jq is optional here, so without it the setting cannot be read and both install.
   USE_CODEGRAPH=1 USE_GRAPHIFY=1
   if [[ $what == all ]] && have jq; then
-    resolve_tools "$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    resolve_tools
     [[ $USE_GRAPHIFY == 1 ]] || info "graphify skipped (tools=$TOOLS)"
     [[ $USE_CODEGRAPH == 1 ]] || info "codegraph skipped (tools=$TOOLS)"
   fi
@@ -313,7 +332,7 @@ graphify_hooks_installed() {
 
 cmd_setup() {
   local root; root=$(repo_root)
-  resolve_tools "$root"
+  resolve_tools
   if [[ $USE_CODEGRAPH == 1 ]]; then have codegraph || die "codegraph missing (run: repo-intel install)"; fi
   if [[ $USE_GRAPHIFY == 1 ]]; then have graphify || die "graphify missing (run: repo-intel install)"; fi
   ensure_gitignore "$root"
@@ -331,7 +350,7 @@ cmd_setup() {
 }
 
 cmd_config() {
-  local global=0 show=0 backend="" model="" base_url="" tools="" target root current
+  local global=0 show=0 backend="" model="" base_url="" tools="" target current
   while [[ $# -gt 0 ]]; do
     case $1 in
       --global) global=1 ;;
@@ -344,13 +363,15 @@ cmd_config() {
     esac
     shift
   done
-  root=$(git rev-parse --show-toplevel 2>/dev/null || true)
   if [[ $show == 1 ]]; then
-    resolve_llm "$root"
-    resolve_tools "$root"
+    resolve_llm
+    resolve_tools
     printf 'backend=%s model=%s base_url=%s tools=%s\n' "$BACKEND" "$MODEL" "$BASE_URL" "$TOOLS"
     return
   fi
+  # Settings are per Claude profile now. A repository write is refused, never widened into a
+  # machine-wide one; --global stays the explicit fallback store.
+  [[ $global == 1 ]] || die "per-repository config is gone; set tools, backend, model and base URL once per Claude profile with \`/plugin configure\` (plugin repo-intel), or write the machine-wide fallback explicitly with --global"
   [[ -n $backend || -n $tools ]] || die "config needs --backend, --tools or --show"
   [[ -n $backend || ( -z $model && -z $base_url ) ]] || die "--model and --base-url need --backend"
   [[ -z $tools ]] || valid_tools "$tools" || die "--tools must be $tools_values"
@@ -360,12 +381,7 @@ cmd_config() {
       *) die "--base-url only applies to openai, claude and ollama; a graphify provider keeps its URL in ~/.graphify/providers.json" ;;
     esac
   fi
-  if [[ $global == 1 ]]; then
-    target=$(user_config); mkdir -p "$(dirname "$target")"
-  else
-    [[ -n $root ]] || die "not in a git repo; use --global"
-    target=$root/.repo-intel.json
-  fi
+  target=$(user_config); mkdir -p "$(dirname "$target")"
   current='{}'
   if [[ -f $target ]]; then
     jq -e 'type == "object"' "$target" >/dev/null 2>&1 || die "$target is not a JSON object; fix or remove it first"
@@ -412,8 +428,8 @@ cmd_build() {
   done
   [[ $full == 1 ]] && args+=(--force)
   root=$(repo_root)
-  resolve_tools "$root"
-  resolve_llm "$root"
+  resolve_tools
+  resolve_llm
   backend=$BACKEND model=$MODEL base_url=$BASE_URL
 
   if [[ $USE_CODEGRAPH == 0 ]]; then
@@ -434,7 +450,7 @@ cmd_build() {
       info "backend=agent: code structure only here; run /graphify in your agent CLI for docs"
       args+=(--code-only); code_only=1 ;;
     code-only)
-      [[ -z $backend ]] && info "no backend configured, indexing code only (set one: repo-intel config --backend <name>)"
+      [[ -z $backend ]] && info "no backend configured, indexing code only (set one with /plugin configure, plugin repo-intel)"
       args+=(--code-only); code_only=1 ;;
     *)
       [[ $backend == ollama ]] && args+=(--max-concurrency 1)
@@ -871,7 +887,7 @@ cmd_instructions() {
     esac
   done
   root=$(repo_root)
-  resolve_tools "$root"
+  resolve_tools
   # A tool that is off stays out of the note even if its old output is still on disk.
   [[ $USE_CODEGRAPH == 1 && -d $root/.codegraph ]] && has_cg=1
   [[ $USE_GRAPHIFY == 1 && -f $root/graphify-out/graph.json ]] && has_gf=1

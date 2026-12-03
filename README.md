@@ -11,6 +11,7 @@ instead of Claude Code subagents.
 ```text
 /plugin marketplace add kolezka/marketplace
 /plugin install repo-intel@kolezka
+/plugin configure repo-intel@kolezka
 /reload-plugins
 ```
 
@@ -20,7 +21,7 @@ Then, in the repository: `/repo-intel:setup`, or by hand:
 repo-intel doctor
 repo-intel install                       # install or upgrade to latest: graphify via uv/pipx, codegraph via pnpm/npm,
                                          # and import this plugin's CLAUDE.md from the global one
-repo-intel config --backend litellm --model deepseek/deepseek-v4-flash
+repo-intel config --show                 # inspect the effective backend, model, base URL and tools
 repo-intel setup                         # index, .gitignore, graphify git hooks, first build
 repo-intel instructions                  # CLAUDE.md/AGENTS.md note so agents without this plugin use the graphs too
 repo-intel migrate-hooks                 # dry run: old global hooks this plugin replaces
@@ -79,7 +80,7 @@ count). graphify's own git hook keeps code current.
 Besides that link hook, there is a guard on PreToolUse Skill, Agent and Task. With a backend configured
 it denies `/graphify` builds and graphify extraction subagents (also in a repo with no
 graph yet) and points to `repo-intel build`. `/graphify query`, `path` and `explain` stay
-allowed. `repo-intel config --backend agent` turns the guard off. It costs one `sh` and
+allowed. Set **Graphify backend** to `agent` in `/plugin configure` to turn the guard off. It costs one `sh` and
 one `jq` call for unrelated tools. There are no per-prompt or per-search hooks.
 
 The global import covers your own sessions in every repo. The per-repo block below covers
@@ -110,23 +111,18 @@ code fences are ignored. Writes are atomic and keep the file's mode.
 
 Skills: `/repo-intel:setup`, `/repo-intel:build`, `/repo-intel:route` (which tool answers which question).
 
-## Choosing the tools
+## Configure the plugin
 
-By default a repo uses both codegraph and graphify. To use only one, set `tools` in the
-same config file as the backend:
+In Claude Code, run `/plugin configure repo-intel@kolezka`. If you installed from a different marketplace, use the ID shown in `/plugin`. The four options apply to **every repository in this Claude profile**:
 
-```bash
-repo-intel config --tools codegraph      # or graphify, or both
-```
+| Field | What to enter |
+|---|---|
+| Graph tools (`tools`) | `codegraph`, `graphify`, or `both`. `inherit` uses the machine-wide setting, or `both` if none is set. |
+| Graphify backend (`backend`) | A built-in backend or your graphify provider name. Leave blank for the machine-wide backend, or code-only indexing if none is set. |
+| Model (`model`) | Optional model name for the selected backend. |
+| Base URL (`base_url`) | Optional endpoint for `openai`, `claude`, or `ollama`. Keep API keys in the environment. |
 
-```json
-{ "tools": "codegraph", "llm": { "backend": "litellm" } }
-```
-
-`REPO_INTEL_TOOLS` overrides the file. Otherwise the first file that sets `tools` wins
-(repo `.repo-intel.json`, then `~/.config/repo-intel/config.json`), on its own: a repo
-file with only a backend still takes `tools` from the user file. An unknown value is an
-error, not a silent fallback.
+Follow Claude's reload or restart prompt, then run `repo-intel config --show` to see the effective settings. For one command, `REPO_INTEL_TOOLS` overrides the tools selection independently of the backend. Use Claude Code 2.1.285 or later for the native configuration flow, including the CLI's read-only `claude plugin configure --json` lookup.
 
 The tool that is off is skipped everywhere: a bare `install` does not install it
 (`install graphify` or `install codegraph` still does), `setup` neither indexes it nor
@@ -139,8 +135,9 @@ the hook files. With `tools=codegraph`, a missing
 `codegraph` fails the build rather than doing nothing. The build guard hook does not
 read `tools`.
 
-`config --tools` changes only the `tools` key and `config --backend` replaces only the
-`llm` section, so each keeps the other.
+### Migrating from `.repo-intel.json`
+
+Open the dialog once in the profile you want to configure. Copy `tools` to **Graph tools**, and `llm.backend`, `llm.model`, `llm.base_url` to **Graphify backend**, **Model**, **Base URL**. If your repos disagree, choose the settings you want for this profile. Nothing imports or deletes the old files; the CLI and hook ignore them. An old unscoped `repo-intel config --backend ...` or `--tools ...` command now reports how to configure the plugin instead of silently changing every repo.
 
 ## LLM backend
 
@@ -158,12 +155,14 @@ graphify indexes `.svelte` files itself. Older versions of this plugin added `*.
 | `code-only` | No LLM; code structure only. Also what `build` does when nothing is configured |
 | `agent` | Build with the current agent CLI: its subagents run `/graphify`, `build` indexes code only |
 
-Config lives in `.repo-intel.json` at the repo root (commit it to share the choice) or in
-`~/.config/repo-intel/config.json` with `--global`. `REPO_INTEL_BACKEND` and
-`REPO_INTEL_MODEL` override both. Backend, model and URL always come from the same
-source, so a repo backend never picks up the user config's model. The file holds names
-and URLs only; keys stay in the environment. `--base-url` applies to `openai`, `claude`
-and `ollama`; a graphify provider keeps its URL in `~/.graphify/providers.json`.
+An explicit `REPO_INTEL_BACKEND` wins over the profile and uses only `REPO_INTEL_MODEL` if supplied. Otherwise the profile's backend, model and URL are selected together. Without a profile backend, `repo-intel` uses the group from `${XDG_CONFIG_HOME:-~/.config}/repo-intel/config.json` if present. `REPO_INTEL_MODEL` can override the model for the selected backend. Only `openai`, `claude` and `ollama` take a base URL here; custom providers keep theirs in `~/.graphify/providers.json`.
+
+To configure the fallback outside Claude, use `repo-intel config --global --backend ollama --model qwen3`. To script the **native profile** configuration instead, Claude Code 2.1.285+ accepts a JSON object of option values on stdin:
+
+```bash
+printf '%s\n' '{"backend":"ollama","model":"qwen3","base_url":"http://localhost:11434","tools":"graphify"}' |
+  claude plugin configure repo-intel@kolezka --values-stdin
+```
 
 codegraph has no LLM step: it indexes with tree-sitter, so there is nothing to route.
 
