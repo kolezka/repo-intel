@@ -96,6 +96,39 @@ esac
 exit 0
 EOF
 chmod +x "$work/fakebin/codebase-memory-mcp"
+
+# Fake qmd. Like the real one, it uses ./.qmd/ when present (collections one name per
+# line in .qmd/collections, unembedded count in .qmd/pending), else a global index.
+# Sentinels under $work:
+#   qmd.embed-fail      embed exits 1
+#   qmd.embed-noop      embed exits 0 but leaves documents without vectors
+#   qmd.foreign         status reports a different index
+cat > "$work/fakebin/qmd" <<EOF
+#!/bin/sh
+printf '%s|%s\n' "\$(pwd -P)" "\$*" >> "$work/qmd.log"
+docs() { find . -name '*.md' -not -path './.git/*' -not -path './.qmd/*' | wc -l | tr -d ' '; }
+case \$1 in
+--version) echo 'qmd 0.0.0-fake' ;;
+init) mkdir -p .qmd && echo 'collections: {}' > .qmd/index.yml && : > .qmd/collections && echo 'ready to go with new local index' ;;
+collection)
+  case \$2 in
+  list) if [ -s .qmd/collections ]; then echo 'Collections (1):'; else echo "No collections found. Run 'qmd collection add .' to create one."; fi ;;
+  add) [ "\$3" = . ] && [ "\$4" = --name ] || exit 2
+       grep -qx "\$5" .qmd/collections 2>/dev/null && { echo "Collection '\$5' already exists."; exit 1; }
+       echo "\$5" >> .qmd/collections; docs > .qmd/pending ;;
+  esac ;;
+status)
+  if [ -f "$work/qmd.foreign" ] || [ ! -d .qmd ]; then echo "Index: $work/global/index.sqlite"; else echo "Index: \$(pwd -P)/.qmd/index.sqlite"; fi
+  echo; echo 'Documents'; echo "  Total:    \$(docs) files indexed"
+  p=\$(/bin/cat .qmd/pending 2>/dev/null || echo 0); [ "\$p" = 0 ] || echo "  Pending:  \$p need embedding (run 'qmd embed')" ;;
+update) docs > .qmd/pending; echo '✓ All collections updated.' ;;
+embed)
+  [ -f "$work/qmd.embed-fail" ] && { echo 'model download failed' >&2; exit 1; }
+  [ -f "$work/qmd.embed-noop" ] || echo 0 > .qmd/pending ;;
+esac
+exit 0
+EOF
+chmod +x "$work/fakebin/qmd"
 export PATH="$work/fakebin:$PATH"
 
 # Fake installers, one per own directory so a test can compose an install-time
@@ -509,7 +542,7 @@ done
 
 echo "cli"
 
-jq -e '.userConfig | keys == ["backend", "base_url", "codebase_memory", "codegraph", "graphify", "model"]' "$here/.claude-plugin/plugin.json" >/dev/null 2>&1
+jq -e '.userConfig | keys == ["backend", "base_url", "codebase_memory", "codegraph", "graphify", "model", "qmd"]' "$here/.claude-plugin/plugin.json" >/dev/null 2>&1
 check "plugin configuration exposes no credential options" $? "got: $(jq -c '.userConfig | keys' "$here/.claude-plugin/plugin.json" 2>/dev/null)"
 
 out=$("$cli" help 2>&1)
@@ -1497,7 +1530,7 @@ check "a toggle that is not true or false is an error" \
   "$([ $rc != 0 ] && grep -q 'option codegraph must be true or false' <<<"$out"; echo $?)" "rc=$rc out: $out"
 
 profile_options '{"codebase_memory":false}'
-for case in 'codegraph, codebase-memory-mcp|codegraph,codebase-memory' 'all|codegraph,graphify,codebase-memory' 'graphify both|codegraph,graphify'; do
+for case in 'codegraph, codebase-memory-mcp|codegraph,codebase-memory' 'all|codegraph,graphify,codebase-memory,qmd' 'qmd,codegraph|codegraph,qmd' 'graphify both|codegraph,graphify'; do
   v=${case%|*} want=${case#*|}
   got=$(cd "$r" && REPO_INTEL_TOOLS=$v "$cli" config --show 2>&1 | sed -n 's/.* tools=//p')
   check "REPO_INTEL_TOOLS='$v' resolves to $want" "$([ "$got" = "$want" ]; echo $?)" "got: $got"
@@ -1611,6 +1644,96 @@ check "install leaves an existing MCP registration alone" \
 rm -f "$CLAUDE_CONFIG_DIR/.claude.json"
 out=$("$cli" install codebase 2>&1); rc=$?
 check "install rejects an unknown target" "$([ $rc != 0 ] && grep -q 'unknown target: codebase' <<<"$out"; echo $?)" "rc=$rc out: $out"
+cfg_reset
+
+echo "qmd"
+
+rq=$(new_repo qmdrepo); rq_phys=$(cd "$rq" && pwd -P)
+mkdir -p "$rq/docs"; printf '# A\n' > "$rq/docs/a.md"; printf '# B\n' > "$rq/README.md"
+profile_options '{"codegraph":false,"graphify":false,"qmd":true}'
+check "the qmd toggle selects qmd alone" "$([ "$(cd "$rq" && "$cli" config --show 2>&1 | sed -n 's/.* tools=//p')" = qmd ]; echo $?)" ""
+rm -f "$work/qmd.log" "$work/codegraph.log" "$work/graphify.log"
+out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
+check "first build creates the repo's own qmd index with one collection, then updates and embeds" \
+  "$([ $rc = 0 ] && grep -qxF "$rq_phys|init" "$work/qmd.log" && grep -qxF "$rq_phys|collection add . --name qmdrepo" "$work/qmd.log" \
+     && grep -qxF "$rq_phys|update" "$work/qmd.log" && grep -qxF "$rq_phys|embed" "$work/qmd.log" \
+     && grep -q 'qmd: 2 documents indexed and embedded' <<<"$out" && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ]; echo $?)" \
+  "rc=$rc out: $out; log: $(cat "$work/qmd.log" 2>/dev/null)"
+rm -f "$work/qmd.log"
+out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
+check "a later build keeps the index and its collections" \
+  "$([ $rc = 0 ] && ! grep -q '|init$\||collection add' "$work/qmd.log" && grep -qxF "$rq_phys|update" "$work/qmd.log" && [ "$(wc -l < "$rq/.qmd/collections" | tr -d ' ')" = 1 ]; echo $?)" \
+  "rc=$rc out: $out; log: $(cat "$work/qmd.log" 2>/dev/null)"
+touch "$work/qmd.embed-fail"
+out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
+check "a failing qmd embed fails the build" "$([ $rc != 0 ] && grep -q 'qmd embed failed' <<<"$out"; echo $?)" "rc=$rc out: $out"
+rm -f "$work/qmd.embed-fail"; touch "$work/qmd.embed-noop"
+out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
+check "qmd embed exiting 0 with documents still unembedded fails the build" \
+  "$([ $rc != 0 ] && grep -q 'left 2 documents without vectors' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rq" && "$cli" doctor 2>&1)
+check "doctor reports documents still waiting for embeddings" \
+  "$(grep -qE '^  qmd-index +2 documents in .qmd/, 2 need embedding \(run: repo-intel build\)$' <<<"$out"; echo $?)" "got: $out"
+rm -f "$work/qmd.embed-noop"
+(cd "$rq" && "$cli" build >/dev/null 2>&1)
+out=$(cd "$rq" && "$cli" doctor 2>&1)
+check "doctor reports the repo's qmd index" "$(grep -qE '^  qmd-index +2 documents in .qmd/$' <<<"$out"; echo $?)" "got: $out"
+check "doctor reports the qmd MCP server as not registered" "$(grep -qE '^  qmd-mcp +not registered for Claude Code' <<<"$out"; echo $?)" "got: $out"
+touch "$work/qmd.foreign"
+out=$(cd "$rq" && "$cli" doctor 2>&1); rc=$?
+check "doctor refuses a qmd reading from another index and exits nonzero" \
+  "$([ $rc != 0 ] && grep -qE "^  qmd-index +unknown, qmd status reports index $work/global/index.sqlite" <<<"$out"; echo $?)" "rc=$rc got: $out"
+out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
+check "build refuses to update an index that is not the repo's own" \
+  "$([ $rc != 0 ] && grep -q "qmd is not using" <<<"$out" && ! grep -q '|update$' <(grep -F "$rq_phys|" "$work/qmd.log" | tail -1); echo $?)" "rc=$rc out: $out"
+rm -f "$work/qmd.foreign"
+rqn=$(new_repo qmd-none)
+out=$(cd "$rqn" && "$cli" doctor 2>&1)
+check "doctor reports a repo without a qmd index" "$(grep -qE '^  qmd-index +none \(run: repo-intel build\)$' <<<"$out"; echo $?)" "got: $out"
+out=$(cd "$rq" && REPO_INTEL_TOOLS=codegraph "$cli" doctor 2>&1)
+check "doctor marks qmd off and skips its MCP check" \
+  "$(grep -qE '^  qmd-index +off \(tools=codegraph\)$' <<<"$out" && ! grep -q qmd-mcp <<<"$out"; echo $?)" "got: $out"
+
+rm -f "$rq/.gitignore"
+(cd "$rq" && "$cli" setup >/dev/null 2>&1); rc=$?
+check "setup with only qmd on ignores .qmd/ and nothing else" \
+  "$([ $rc = 0 ] && [ "$(cat "$rq/.gitignore")" = .qmd/ ]; echo $?)" "rc=$rc got: $(cat "$rq/.gitignore" 2>/dev/null)"
+check "instructions describe qmd for a repo with a qmd index" \
+  "$(grep -q 'use qmd, from the repo root' "$rq/AGENTS.md" && grep -q 'qmd update && qmd embed' "$rq/AGENTS.md" && ! grep -q 'codebase-memory\|use codegraph\|use graphify' "$rq/AGENTS.md"; echo $?)" \
+  "got: $(cat "$rq/AGENTS.md" 2>/dev/null)"
+(cd "$rq" && REPO_INTEL_TOOLS=codegraph "$cli" instructions >/dev/null 2>&1)
+check "instructions drop qmd once it is off" "$(! grep -q qmd "$rq/AGENTS.md" 2>/dev/null; echo $?)" "got: $(cat "$rq/AGENTS.md" 2>/dev/null)"
+
+out=$(cd "$rq" && PATH="$work/bin-nocbm:/usr/bin:/bin" "$cli" build 2>&1); rc=$?
+check "qmd alone and missing fails the build" "$([ $rc != 0 ] && grep -q 'qmd missing' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rq" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=codegraph,qmd "$cli" build 2>&1); rc=$?
+check "qmd missing next to another tool is skipped, not fatal" "$([ $rc = 0 ] && grep -q 'qmd missing, skipped' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rq" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=qmd "$cli" setup 2>&1); rc=$?
+check "setup with qmd on and missing stops before running anything" "$([ $rc != 0 ] && grep -q 'qmd missing' <<<"$out"; echo $?)" "rc=$rc out: $out"
+
+rm -f "$work/pnpm.log" "$work/claude.log"
+out=$(cd "$rq" && PATH=$(install_path bin-jq bin-pnpm bin-claude) "$cli" install 2>&1); rc=$?
+check "bare install with only qmd on installs it and registers 'qmd mcp'" \
+  "$([ $rc = 0 ] && [ "$(cat "$work/pnpm.log")" = 'add -g @tobilu/qmd@latest' ] && grep -qx 'mcp add --scope user qmd -- qmd mcp' "$work/claude.log"; echo $?)" \
+  "rc=$rc out: $out; pnpm: $(cat "$work/pnpm.log" 2>/dev/null); claude: $(cat "$work/claude.log" 2>/dev/null)"
+rm -f "$work/pnpm.log" "$work/claude.log"
+out=$(cd "$rq" && PATH=$(install_path bin-pnpm bin-claude fakebin) "$cli" install qmd 2>&1); rc=$?
+check "install never adds a second qmd next to one on PATH" \
+  "$([ $rc = 0 ] && [ ! -e "$work/pnpm.log" ] && grep -q 'qmd already installed: qmd 0.0.0-fake' <<<"$out"; echo $?)" "rc=$rc out: $out"
+jq -n '{mcpServers: {qmd: {command: "qmd", args: ["mcp"]}}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+rm -f "$work/claude.log"
+out=$(cd "$rq" && PATH=$(install_path bin-claude fakebin) "$cli" install qmd 2>&1); rc=$?
+check "install leaves an existing qmd MCP registration alone" \
+  "$([ $rc = 0 ] && [ ! -e "$work/claude.log" ] && grep -q 'qmd MCP server already registered' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rq" && "$cli" doctor 2>&1)
+check "doctor finds the qmd MCP server in .claude.json" "$(grep -qE "^  qmd-mcp +$CLAUDE_CONFIG_DIR/.claude.json$" <<<"$out"; echo $?)" "got: $out"
+jq -n '{mcpServers: {"qmd-notes": {command: "qmd"}}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+out=$(cd "$rq" && "$cli" doctor 2>&1)
+check "a server merely named like qmd does not count as the qmd MCP server" "$(grep -qE '^  qmd-mcp +not registered' <<<"$out"; echo $?)" "got: $out"
+rm -f "$CLAUDE_CONFIG_DIR/.claude.json"
+jq '. + {enabledPlugins: {"qmd@qmd": true}}' "$CLAUDE_CONFIG_DIR/settings.json" > "$work/s.json" && mv "$work/s.json" "$CLAUDE_CONFIG_DIR/settings.json"
+out=$(cd "$rq" && "$cli" doctor 2>&1)
+check "doctor finds the qmd MCP server from the qmd plugin" "$(grep -qE '^  qmd-mcp +plugin qmd@qmd$' <<<"$out"; echo $?)" "got: $out"
 cfg_reset
 
 echo "graphify contract (real binary)"

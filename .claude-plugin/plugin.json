@@ -1,7 +1,7 @@
 {
   "name": "repo-intel",
   "version": "0.2.0",
-  "description": "Installs codegraph, graphify and codebase-memory-mcp in a repository, keeps the graphs fresh, routes the agent to the right one through a CLAUDE.md import, and runs graphify's semantic extraction on a configured LLM backend (LiteLLM, Ollama, OpenAI-compatible) instead of agent subagents.",
+  "description": "Installs codegraph, graphify, codebase-memory-mcp and qmd in a repository, keeps the graphs fresh, routes the agent to the right one through a CLAUDE.md import, and runs graphify's semantic extraction on a configured LLM backend (LiteLLM, Ollama, OpenAI-compatible) instead of agent subagents.",
   "author": {
     "name": "Mariusz Rakus"
   },
@@ -25,6 +25,12 @@
       "description": "Index the repo with codebase-memory-mcp and register its MCP server on install (local, no LLM).",
       "default": false
     },
+    "qmd": {
+      "type": "boolean",
+      "title": "Use qmd",
+      "description": "Index the repo's Markdown with qmd for local hybrid search and register its MCP server on install. The first build downloads an embedding model.",
+      "default": false
+    },
     "backend": {
       "type": "string",
       "title": "Graphify backend",
@@ -45,6 +51,7 @@
     "codegraph",
     "graphify",
     "codebase-memory-mcp",
+    "qmd",
     "knowledge-graph",
     "hooks",
     "litellm",

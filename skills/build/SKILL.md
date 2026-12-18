@@ -9,7 +9,8 @@ Run `repo-intel build` from the repository root. Add `--full` only when the user
 asks for a full rebuild or the incremental build produced a broken graph.
 
 - The build refreshes codegraph (`codegraph sync`), reindexes codebase-memory-mcp
-  when it is on (`index_repository`), then runs `graphify extract` on the
+  when it is on (`index_repository`), updates and embeds the repo's qmd index when
+  qmd is on (`qmd update`, `qmd embed`), then runs `graphify extract` on the
   configured backend. Without a backend it indexes code only and calls no LLM.
 - Never build the graph with the `/graphify` skill or with extraction subagents
   when a backend is configured. The repo-intel hook denies those calls.

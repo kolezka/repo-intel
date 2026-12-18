@@ -1,7 +1,7 @@
 # repo-intel config precedence, shared by bin/repo-intel (bash) and the build guard hook (sh).
 # POSIX sh, needs jq. Callers set the profile options first (RI_P_BACKEND, RI_P_MODEL,
 # RI_P_BASE_URL, RI_P_SRC; for tools RI_P_CODEGRAPH, RI_P_GRAPHIFY, RI_P_CODEBASE_MEMORY,
-# each "true", "false" or "" when unset, and the legacy RI_P_TOOLS), each possibly empty.
+# RI_P_QMD, each "true", "false" or "" when unset, and the legacy RI_P_TOOLS), each possibly empty.
 # Nothing here reads or writes a repository file.
 
 ri_us=$(printf '\037')
@@ -54,14 +54,15 @@ ri_resolve_llm() {
 }
 
 # Canonical tool names, in the order a tools list is printed.
-ri_tools_help='a comma list of codegraph, graphify and codebase-memory (or both, all)'
+ri_tools_help='a comma list of codegraph, graphify, codebase-memory and qmd (or both, all)'
 
-# Joins the ri_cg/ri_gf/ri_cm flags into RI_TOOLS and RI_USE_*. Returns 1 if all are off.
+# Joins the ri_cg/ri_gf/ri_cm/ri_qm flags into RI_TOOLS and RI_USE_*. Returns 1 if all are off.
 ri_set_tools() {
-  RI_USE_CODEGRAPH=$ri_cg RI_USE_GRAPHIFY=$ri_gf RI_USE_CODEBASE_MEMORY=$ri_cm RI_TOOLS=''
+  RI_USE_CODEGRAPH=$ri_cg RI_USE_GRAPHIFY=$ri_gf RI_USE_CODEBASE_MEMORY=$ri_cm RI_USE_QMD=$ri_qm RI_TOOLS=''
   [ "$ri_cg" = 1 ] && RI_TOOLS=codegraph
   [ "$ri_gf" = 1 ] && RI_TOOLS=${RI_TOOLS:+$RI_TOOLS,}graphify
   [ "$ri_cm" = 1 ] && RI_TOOLS=${RI_TOOLS:+$RI_TOOLS,}codebase-memory
+  [ "$ri_qm" = 1 ] && RI_TOOLS=${RI_TOOLS:+$RI_TOOLS,}qmd
   [ -n "$RI_TOOLS" ]
 }
 
@@ -69,7 +70,7 @@ ri_set_tools() {
 # graphify) or "all". codebase-memory-mcp is accepted for codebase-memory. Returns 1 on
 # an unknown name or an empty list, so a typo never silently turns a tool off.
 ri_parse_tools() {
-  ri_cg=0 ri_gf=0 ri_cm=0
+  ri_cg=0 ri_gf=0 ri_cm=0 ri_qm=0
   # Only these characters, so the unquoted loop below can never glob.
   case $1 in *[!a-z,\ -]*|'') return 1 ;; esac
   for ri_t in $(printf '%s' "$1" | tr ',' ' '); do
@@ -77,18 +78,19 @@ ri_parse_tools() {
       codegraph) ri_cg=1 ;;
       graphify) ri_gf=1 ;;
       codebase-memory|codebase-memory-mcp) ri_cm=1 ;;
+      qmd) ri_qm=1 ;;
       both) ri_cg=1 ri_gf=1 ;;
-      all) ri_cg=1 ri_gf=1 ri_cm=1 ;;
+      all) ri_cg=1 ri_gf=1 ri_cm=1 ri_qm=1 ;;
       *) return 1 ;;
     esac
   done
   ri_set_tools
 }
 
-# Sets RI_TOOLS (canonical list), RI_USE_CODEGRAPH, RI_USE_GRAPHIFY, RI_USE_CODEBASE_MEMORY
-# and RI_TOOLS_SRC, independently of the LLM group. First match wins: REPO_INTEL_TOOLS,
+# Sets RI_TOOLS (canonical list), RI_USE_CODEGRAPH, RI_USE_GRAPHIFY, RI_USE_CODEBASE_MEMORY,
+# RI_USE_QMD and RI_TOOLS_SRC, independently of the LLM group. First match wins: REPO_INTEL_TOOLS,
 # the profile toggles if any is set (an unset one takes its default: codegraph and
-# graphify on, codebase-memory off), the legacy profile tools value unless empty or
+# graphify on, codebase-memory and qmd off), the legacy profile tools value unless empty or
 # "inherit", the --global store, else codegraph and graphify.
 ri_resolve_tools() {
   RI_ERR='' RI_TOOLS='' RI_TOOLS_SRC=''
@@ -97,10 +99,10 @@ ri_resolve_tools() {
     ri_parse_tools "$REPO_INTEL_TOOLS" && return 0
     RI_ERR="tools must be $ri_tools_help (got \"$REPO_INTEL_TOOLS\" from $RI_TOOLS_SRC)"; return 1
   fi
-  if [ -n "${RI_P_CODEGRAPH:-}${RI_P_GRAPHIFY:-}${RI_P_CODEBASE_MEMORY:-}" ]; then
+  if [ -n "${RI_P_CODEGRAPH:-}${RI_P_GRAPHIFY:-}${RI_P_CODEBASE_MEMORY:-}${RI_P_QMD:-}" ]; then
     RI_TOOLS_SRC=${RI_P_SRC:-plugin options}
-    ri_cg=1 ri_gf=1 ri_cm=0
-    for ri_kv in "codegraph=${RI_P_CODEGRAPH:-}" "graphify=${RI_P_GRAPHIFY:-}" "codebase_memory=${RI_P_CODEBASE_MEMORY:-}"; do
+    ri_cg=1 ri_gf=1 ri_cm=0 ri_qm=0
+    for ri_kv in "codegraph=${RI_P_CODEGRAPH:-}" "graphify=${RI_P_GRAPHIFY:-}" "codebase_memory=${RI_P_CODEBASE_MEMORY:-}" "qmd=${RI_P_QMD:-}"; do
       ri_v=${ri_kv#*=}
       case $ri_v in
         true) ri_b=1 ;;
@@ -112,6 +114,7 @@ ri_resolve_tools() {
         codegraph) ri_cg=$ri_b ;;
         graphify) ri_gf=$ri_b ;;
         codebase_memory) ri_cm=$ri_b ;;
+        qmd) ri_qm=$ri_b ;;
       esac
     done
     ri_set_tools && return 0
