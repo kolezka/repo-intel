@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# repo-intel: set up, build and inspect codegraph + graphify for one repository.
+# repo-intel: set up, build and inspect codegraph, graphify and codebase-memory-mcp for one repository.
 set -euo pipefail
 
 usage() {
@@ -8,8 +8,10 @@ Usage: repo-intel <command> [options]
 
   doctor                     Report tools, config, graphs (and if stale), the CLAUDE.md import
                              and duplicate global hooks
-  install [graphify|codegraph|claude-md|all]
+  install [graphify|codegraph|codebase-memory|claude-md|all]
                              Install or upgrade to latest (graphify via uv/pipx, codegraph via pnpm/npm),
+                             install codebase-memory-mcp via pnpm/npm if it is not on PATH yet and
+                             register its MCP server for Claude Code,
                              and reference this plugin's CLAUDE.md from the global one
                              (${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md) through a version-free
                              link at ${CLAUDE_CONFIG_DIR:-~/.claude}/repo-intel/CLAUDE.md
@@ -22,18 +24,20 @@ Usage: repo-intel <command> [options]
                              B: a graphify provider (see `graphify provider list`),
                              ollama, openai, claude, gemini, deepseek, kimi,
                              code-only (no LLM), or agent (current agent CLI subagents)
-                             T: codegraph, graphify or both (the default). install,
-                             setup, build, doctor and instructions skip the one that is off
+                             T: a comma list of codegraph, graphify and codebase-memory,
+                             or both (codegraph,graphify: the default) or all. install,
+                             setup, build, doctor and instructions skip the tools that are off
   config --show              Print the effective config
   build [--full] [--strict]
-                             Refresh codegraph and graphify using the configured backend.
+                             Refresh codegraph, codebase-memory-mcp and graphify (graphify
+                             on the configured backend).
                              --strict fails the build if graphify could not fully parse
                              every file (see the partial-parse warning)
   instructions [--remove]    Write (or remove) a short managed block in AGENTS.md
                              pointing any agent, with or without this plugin, at
-                             codegraph/graphify, and an `@AGENTS.md` import of it in
-                             CLAUDE.md. Needs .codegraph/ and/or
-                             graphify-out/graph.json to already exist
+                             the selected graphs, and an `@AGENTS.md` import of it in
+                             CLAUDE.md. Needs .codegraph/, graphify-out/graph.json or
+                             a codebase-memory-mcp index to already exist
   migrate-hooks [--apply]    Remove the global `graphify hook-guard` and
                              `codegraph prompt-hook` entries this plugin replaces
                              (dry run unless --apply; backs up settings.json)
@@ -77,6 +81,7 @@ load_profile() {
   [[ $profile_loaded == 0 ]] || return 0
   profile_loaded=1
   RI_P_TOOLS='' RI_P_BACKEND='' RI_P_MODEL='' RI_P_BASE_URL='' RI_P_SRC=''
+  RI_P_CODEGRAPH='' RI_P_GRAPHIFY='' RI_P_CODEBASE_MEMORY=''
   settings=$(settings_file)
   id=$(plugin_id_from_path)
   if [[ -z $id && -f $settings ]]; then
@@ -88,15 +93,26 @@ load_profile() {
   registry=${settings%/*}/plugins/installed_plugins.json
   if [[ -f $registry ]] && have claude && jq -e --arg id "$id" '.plugins[$id] | length > 0' "$registry" >/dev/null; then
     configured=$(claude plugin configure "$id" --json) || die "cannot read plugin options for $id"
-    options=$(jq -ce '.inputs | objects' <<<"$configured") || die "Claude returned no plugin options for $id"
+    # inputs carries defaults for unset options; a tool toggle counts only once it is saved,
+    # so an untouched dialog still falls back to the legacy and machine-wide tools values.
+    options=$(jq -ce '(.configured // (.inputs | keys)) as $set | .inputs | objects
+      | with_entries(select(.key as $k | ($k | IN("codegraph", "graphify", "codebase_memory") | not) or ($set | index($k))))' <<<"$configured") \
+      || die "Claude returned no plugin options for $id"
+    # The removed Graph tools option is no longer in the schema, so read its saved value directly.
+    if [[ -f $settings ]] && ! jq -e 'has("tools")' <<<"$options" >/dev/null; then
+      options=$(jq -c --arg id "$id" --argjson o "$options" '$o + (.pluginConfigs[$id].options // {} | {tools} | with_entries(select(.value != null)))' "$settings") \
+        || die "cannot read $settings"
+    fi
   elif [[ -f $settings ]]; then
     # Standalone CLI, including machines without the Claude executable.
     options=$(jq -c --arg id "$id" '.pluginConfigs[$id].options // {}' "$settings") || die "cannot read $settings"
   else
     return 0
   fi
-  row=$(jq -r '[.tools, .backend, .model, .base_url] | map((. // "") | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' <<<"$options") || die "invalid plugin options for $id"
-  IFS=$ri_us read -r RI_P_TOOLS RI_P_BACKEND RI_P_MODEL RI_P_BASE_URL <<<"$row"
+  # Not `// ""`: that would also blank a saved false.
+  row=$(jq -r '[.tools, .backend, .model, .base_url, .codegraph, .graphify, .codebase_memory]
+    | map(if . == null then "" else tostring | gsub("[\r\n\u001f]"; " ") end) | join("\u001f")' <<<"$options") || die "invalid plugin options for $id"
+  IFS=$ri_us read -r RI_P_TOOLS RI_P_BACKEND RI_P_MODEL RI_P_BASE_URL RI_P_CODEGRAPH RI_P_GRAPHIFY RI_P_CODEBASE_MEMORY <<<"$row"
   RI_P_SRC="plugin options ($id)"
 }
 
@@ -107,19 +123,56 @@ resolve_llm() {
   BACKEND=$RI_BACKEND MODEL=$RI_MODEL BASE_URL=$RI_BASE_URL
 }
 
-tools_values='codegraph, graphify or both'
-valid_tools() { [[ $1 == codegraph || $1 == graphify || $1 == both ]]; }
-
-# Sets TOOLS, USE_CODEGRAPH and USE_GRAPHIFY. An unknown value is fatal, so a typo never
-# silently turns a tool off.
+# Sets TOOLS (a canonical comma list), USE_CODEGRAPH, USE_GRAPHIFY and USE_CODEBASE_MEMORY.
+# An unknown value is fatal, so a typo never silently turns a tool off.
 resolve_tools() {
   load_profile
   ri_resolve_tools || die "$RI_ERR"
   TOOLS=$RI_TOOLS
-  USE_CODEGRAPH=0 USE_GRAPHIFY=0
-  [[ $TOOLS == graphify ]] || USE_CODEGRAPH=1
-  [[ $TOOLS == codegraph ]] || USE_GRAPHIFY=1
-  return 0
+  USE_CODEGRAPH=$RI_USE_CODEGRAPH USE_GRAPHIFY=$RI_USE_GRAPHIFY USE_CODEBASE_MEMORY=$RI_USE_CODEBASE_MEMORY
+}
+
+cbm=codebase-memory-mcp
+
+# Sets CBM_PROJECT to the codebase-memory-mcp project indexed for repo root $1, or empty.
+# Returns 1 with CBM_ERR set when the CLI fails, so "not indexed" is never a guess.
+cbm_project_for() {
+  local root out
+  root=$(cd "$1" && pwd -P)
+  CBM_PROJECT='' CBM_ERR=''
+  out=$("$cbm" cli --quiet list_projects --format json --limit 100000 2>&1) || { CBM_ERR=${out//$'\n'/ }; return 1; }
+  CBM_PROJECT=$(jq -er --arg p "$root" '.projects | arrays | first(.[] | select(.root_path == $p) | .name) // ""' <<<"$out" 2>/dev/null) \
+    || { CBM_ERR="unexpected list_projects output: ${out:0:200}"; return 1; }
+}
+
+# Prints where Claude Code gets a codebase-memory MCP server for repo root $1, or nothing.
+cbm_mcp_source() {
+  local root=$1 user_cfg settings
+  user_cfg="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+  settings=$(settings_file)
+  if [[ -f $user_cfg ]] && jq -e --arg r "$root" '[(.mcpServers // {}), (.projects[$r].mcpServers // {}) | keys[]]
+      | any(test("codebase-memory"))' "$user_cfg" >/dev/null 2>&1; then
+    printf '%s' "$user_cfg"
+  elif [[ -n $root && -f $root/.mcp.json ]] && jq -e '.mcpServers // {} | keys | any(test("codebase-memory"))' "$root/.mcp.json" >/dev/null 2>&1; then
+    printf '%s' "$root/.mcp.json"
+  elif [[ -f $settings ]]; then
+    jq -r '.enabledPlugins // {} | to_entries
+      | first(.[] | select((.key | startswith("codebase-memory@")) and .value == true) | "plugin \(.key)") // ""' "$settings" 2>/dev/null || true
+  fi
+}
+
+# Registers the codebase-memory MCP server for Claude Code (user scope) unless one is
+# already visible. Only the server: none of the hooks, agents or shell edits its own installer adds.
+cbm_register_mcp() {
+  local src
+  src=$(cbm_mcp_source "$(git rev-parse --show-toplevel 2>/dev/null || true)")
+  if [[ -n $src ]]; then info "codebase-memory MCP server already registered ($src)"; return 0; fi
+  if ! have claude; then
+    info "claude not on PATH; register the MCP server yourself: claude mcp add --scope user $cbm -- $cbm"
+    return 0
+  fi
+  claude mcp add --scope user "$cbm" -- "$cbm" || die "could not register the $cbm MCP server (claude mcp add failed)"
+  info "registered the $cbm MCP server for Claude Code (user scope; undo: claude mcp remove --scope user $cbm)"
 }
 
 # Hook commands this plugin replaces: the whole command is one invocation, bare or
@@ -127,13 +180,14 @@ resolve_tools() {
 replaced_hooks='^[[:space:]]*((npx|uvx|bunx|pnpx)([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?([^[:space:]]*/)?(graphify[[:space:]]+hook-guard|codegraph[[:space:]]+prompt-hook)([[:space:]]+[-[:alnum:]_.=]+)*[[:space:]]*$'
 
 cmd_doctor() {
-  local ok=0 root settings dup t imported stable link_target used
+  local ok=0 root settings dup t imported stable link_target used cbm_src
   root=$(git rev-parse --show-toplevel 2>/dev/null || true)
   resolve_tools
-  for t in jq git graphify codegraph; do
+  for t in jq git graphify codegraph "$cbm"; do
     used=1
     [[ $t == codegraph ]] && used=$USE_CODEGRAPH
     [[ $t == graphify ]] && used=$USE_GRAPHIFY
+    [[ $t == "$cbm" ]] && used=$USE_CODEBASE_MEMORY
     if have "$t"; then
       printf '  %-15s %s\n' "$t" "$("$t" --version 2>/dev/null | head -1)"
     elif [[ $used == 0 ]]; then
@@ -144,7 +198,7 @@ cmd_doctor() {
   done
   printf '  %-15s %s\n' tools "$TOOLS"
   if [[ -n $root ]]; then
-    local has_cg=0 has_gf=0
+    local has_cg=0 has_gf=0 has_cm=0
     printf '  %-15s %s\n' repo "$root"
     if [[ $USE_CODEGRAPH == 0 ]]; then printf '  %-15s off (tools=%s)\n' codegraph-index "$TOOLS"
     elif [[ -d $root/.codegraph ]]; then printf '  %-15s present\n' codegraph-index; has_cg=1
@@ -157,11 +211,22 @@ cmd_doctor() {
       printf '  %-15s present\n' graphify-graph; has_gf=1
       graph_is_stale "$root" && printf '  %-15s stale: docs changed since the last build (run: repo-intel build)\n' graphify-graph
     else printf '  %-15s none (run: repo-intel build)\n' graphify-graph; fi
+    if [[ $USE_CODEBASE_MEMORY == 0 ]]; then printf '  %-15s off (tools=%s)\n' codebase-memory "$TOOLS"
+    elif ! have "$cbm"; then printf '  %-15s unknown, %s is not installed\n' codebase-memory "$cbm"
+    elif ! cbm_project_for "$root"; then
+      printf '  %-15s unknown, %s cli failed: %s\n' codebase-memory "$cbm" "$CBM_ERR"; ok=1
+    elif [[ -n $CBM_PROJECT ]]; then printf '  %-15s indexed as %s\n' codebase-memory "$CBM_PROJECT"; has_cm=1
+    else printf '  %-15s not indexed (run: repo-intel build)\n' codebase-memory; fi
     # Older repo-intel versions added this; graphify now indexes Svelte itself.
     [[ $USE_GRAPHIFY == 1 ]] && grep -qxF '*.svelte' "$root/.graphifyignore" 2>/dev/null && \
       printf '  %-15s *.svelte is excluded from graphify; remove that line to index Svelte\n' graphifyignore
-    instructions_status "$root" "$has_cg" "$has_gf"
+    instructions_status "$root" "$has_cg" "$has_gf" "$has_cm"
     printf '  %-15s %s\n' instructions "$INSTR_STATUS"
+  fi
+  if [[ $USE_CODEBASE_MEMORY == 1 ]]; then
+    cbm_src=$(cbm_mcp_source "$root")
+    if [[ -n $cbm_src ]]; then printf '  %-15s %s\n' cbm-mcp "$cbm_src"
+    else printf '  %-15s not registered for Claude Code (run: repo-intel install codebase-memory)\n' cbm-mcp; fi
   fi
   resolve_llm
   printf '  %-15s %s\n' backend "${BACKEND:-unset (build indexes code only; set with /plugin configure, plugin repo-intel)}${MODEL:+ / $MODEL}"
@@ -268,13 +333,18 @@ install_claude_md() {
 
 cmd_install() {
   local what=${1:-all} v
+  case $what in
+    all|graphify|codegraph|codebase-memory|claude-md) ;;
+    *) die "install: unknown target: $what (graphify, codegraph, codebase-memory, claude-md or all)" ;;
+  esac
   # A bare install follows the tools setting; naming a tool installs it regardless.
-  # jq is optional here, so without it the setting cannot be read and both install.
-  USE_CODEGRAPH=1 USE_GRAPHIFY=1
+  # jq is optional here, so without it the setting cannot be read and the defaults install.
+  USE_CODEGRAPH=1 USE_GRAPHIFY=1 USE_CODEBASE_MEMORY=0
   if [[ $what == all ]] && have jq; then
     resolve_tools
     [[ $USE_GRAPHIFY == 1 ]] || info "graphify skipped (tools=$TOOLS)"
     [[ $USE_CODEGRAPH == 1 ]] || info "codegraph skipped (tools=$TOOLS)"
+    [[ $USE_CODEBASE_MEMORY == 1 ]] || info "codebase-memory skipped (tools=$TOOLS)"
   fi
   if [[ $what == graphify || ( $what == all && $USE_GRAPHIFY == 1 ) ]]; then
     # uv resolves `pkg@latest` to the newest release and reinstalls over
@@ -306,6 +376,17 @@ cmd_install() {
       [[ -n $v ]] && info "codegraph: $v"
     fi
   fi
+  if [[ $what == codebase-memory || ( $what == all && $USE_CODEBASE_MEMORY == 1 ) ]]; then
+    # Every running codebase-memory-mcp process must be the same build, so never add a
+    # second copy next to one already on PATH; that copy upgrades with its own installer.
+    if have "$cbm"; then
+      info "$cbm already installed: $("$cbm" --version 2>/dev/null | head -1) at $(command -v "$cbm"); upgrade it the way it was installed"
+    elif have pnpm; then pnpm add -g "$cbm@latest"
+    elif have npm; then npm install -g "$cbm@latest"
+    else die "need pnpm or npm to install $cbm"; fi
+    have jq || die "jq is required to register the $cbm MCP server"
+    cbm_register_mcp
+  fi
   if [[ $what == all || $what == claude-md ]]; then install_claude_md; fi
   have jq || info "jq is missing; the build guard hook stays off without it (brew install jq)"
 }
@@ -335,6 +416,7 @@ cmd_setup() {
   resolve_tools
   if [[ $USE_CODEGRAPH == 1 ]]; then have codegraph || die "codegraph missing (run: repo-intel install)"; fi
   if [[ $USE_GRAPHIFY == 1 ]]; then have graphify || die "graphify missing (run: repo-intel install)"; fi
+  if [[ $USE_CODEBASE_MEMORY == 1 ]]; then have "$cbm" || die "$cbm missing (run: repo-intel install)"; fi
   ensure_gitignore "$root"
   if [[ $USE_CODEGRAPH == 1 && ! -d $root/.codegraph ]]; then (cd "$root" && codegraph init -y); fi
   if [[ $USE_GRAPHIFY == 1 ]]; then (cd "$root" && graphify hook install)
@@ -374,7 +456,10 @@ cmd_config() {
   [[ $global == 1 ]] || die "per-repository config is gone; set tools, backend, model and base URL once per Claude profile with \`/plugin configure\` (plugin repo-intel), or write the machine-wide fallback explicitly with --global"
   [[ -n $backend || -n $tools ]] || die "config needs --backend, --tools or --show"
   [[ -n $backend || ( -z $model && -z $base_url ) ]] || die "--model and --base-url need --backend"
-  [[ -z $tools ]] || valid_tools "$tools" || die "--tools must be $tools_values"
+  if [[ -n $tools ]]; then
+    ri_parse_tools "$tools" || die "--tools must be $ri_tools_help"
+    tools=$RI_TOOLS
+  fi
   if [[ -n $base_url ]]; then
     case $backend in
       openai|claude|ollama) ;;
@@ -417,6 +502,18 @@ run_graphify_extract() {
   trap - EXIT
 }
 
+# Indexes repo root $1. index_repository prints a JSON result; anything but status
+# "indexed" with a zero exit is a failed build, never a silent skip.
+build_codebase_memory() {
+  local root out rc=0 status
+  root=$(cd "$1" && pwd -P)
+  info "$cbm index_repository"
+  out=$("$cbm" cli --quiet index_repository --repo-path "$root") || rc=$?
+  status=$(jq -r 'objects | .status // ""' <<<"$out" 2>/dev/null || true)
+  [[ $rc == 0 && $status == indexed ]] || die "$cbm index_repository failed (exit $rc, status ${status:-none}): ${out:0:500}"
+  info "codebase-memory: $(jq -r '"\(.files_indexed // "?") files, \(.nodes // "?") nodes, \(.edges // "?") edges (project \(.project // "?"))"' <<<"$out")"
+}
+
 cmd_build() {
   local root backend model base_url args=() full=0 strict=0 code_only=0 opt
   for opt in "$@"; do
@@ -441,6 +538,16 @@ cmd_build() {
     die "codegraph missing (run: repo-intel install)"
   else
     info "codegraph missing, skipped"
+  fi
+
+  if [[ $USE_CODEBASE_MEMORY == 0 ]]; then
+    info "codebase-memory off (tools=$TOOLS), skipped"
+  elif have "$cbm"; then
+    build_codebase_memory "$root"
+  elif [[ $TOOLS == codebase-memory ]]; then
+    die "$cbm missing (run: repo-intel install)"
+  else
+    info "$cbm missing, skipped (run: repo-intel install)"
   fi
 
   [[ $USE_GRAPHIFY == 1 ]] || { info "graphify off (tools=$TOOLS), skipped"; return 0; }
@@ -521,8 +628,8 @@ instr_cr=$'\r'
 # Short "how to use the graphs" note for CLAUDE.md/AGENTS.md, written for an
 # agent that does not have this plugin. Mirrors skills/route/SKILL.md. Returned
 # with no trailing newline; callers add one.
-instructions_block() { # has_codegraph(0/1) has_graphify(0/1)
-  local cg=$1 gf=$2
+instructions_block() { # has_codegraph(0/1) has_graphify(0/1) has_codebase_memory(0/1)
+  local cg=$1 gf=$2 cm=${3:-0}
   printf '%s\n' "$instr_begin"
   printf '## Code graphs\n'
   printf '\n'
@@ -538,6 +645,13 @@ instructions_block() { # has_codegraph(0/1) has_graphify(0/1)
     printf 'Concepts, architecture, why something was decided: use graphify.\n'
     printf '`graphify query "<question>"`, `graphify explain X`, `graphify path "A" "B"`.\n'
   fi
+  if [[ $cm == 1 ]]; then
+    printf '\n'
+    printf 'Symbol search, call paths, architecture overview and the impact of uncommitted\n'
+    printf 'changes: use codebase-memory-mcp. Its MCP tools (`search_graph`, `trace_path`,\n'
+    printf '`get_code_snippet`, `get_architecture`, `detect_changes`) if available, else\n'
+    printf '`codebase-memory-mcp cli <tool> --help`.\n'
+  fi
   printf '\n'
   printf 'Literal text, config values, error strings, and every call site before calling\n'
   printf 'a change safe or code unused: use rg (or grep), not the graphs. They miss\n'
@@ -548,8 +662,12 @@ instructions_block() { # has_codegraph(0/1) has_graphify(0/1)
     printf 'and `graphify update .`.\n'
   elif [[ $cg == 1 ]]; then
     printf 'Refresh when stale: `repo-intel build` if installed, else `codegraph sync`.\n'
-  else
+  elif [[ $gf == 1 ]]; then
     printf 'Refresh when stale: `repo-intel build` if installed, else `graphify update .`.\n'
+  fi
+  if [[ $cm == 1 ]]; then
+    printf 'Refresh codebase-memory-mcp: `repo-intel build` if installed, else\n'
+    printf '`codebase-memory-mcp cli index_repository --repo-path .`.\n'
   fi
   printf '%s\n' "$instr_end"
 }
@@ -839,12 +957,12 @@ instructions_apply() {
   ISTATUS="updated"
 }
 
-# Computes the doctor-facing status of the managed block for $2/$3
-# (has_codegraph/has_graphify) at repo root $1: present, missing, n/a (no
+# Computes the doctor-facing status of the managed block for $2/$3/$4
+# (has_codegraph/has_graphify/has_codebase_memory) at repo root $1: present, missing, n/a (no
 # graph yet) or invalid (<reason>). Never dies; a bad symlink or a malformed
 # block is reported, not fatal, since doctor only reads. Sets INSTR_STATUS.
 instructions_status() {
-  local root=$1 has_cg=$2 has_gf=$3
+  local root=$1 has_cg=$2 has_gf=$3 has_cm=${4:-0}
   instructions_resolve "$root"
   if [[ -n $INSTR_CLAUDE_ERR ]]; then
     INSTR_STATUS="invalid (${INSTR_CLAUDE_ERR#*: })"; return
@@ -873,13 +991,13 @@ instructions_status() {
   if [[ $c_ok == 0 ]]; then INSTR_STATUS="invalid ($c_reason)"
   elif [[ $a_ok == 0 ]]; then INSTR_STATUS="invalid ($a_reason)"
   elif [[ -n $c_begin ]] && { [[ $INSTR_SHARED == 1 ]] || [[ -n $a_begin ]]; }; then INSTR_STATUS="present"
-  elif [[ $has_cg == 0 && $has_gf == 0 ]]; then INSTR_STATUS="n/a (no graph yet)"
+  elif [[ $has_cg == 0 && $has_gf == 0 && $has_cm == 0 ]]; then INSTR_STATUS="n/a (no graph yet)"
   else INSTR_STATUS="missing (run: repo-intel instructions)"
   fi
 }
 
 cmd_instructions() {
-  local remove=0 root has_cg=0 has_gf=0 block="" reason=normal arg
+  local remove=0 root has_cg=0 has_gf=0 has_cm=0 block="" reason=normal arg
   for arg in "$@"; do
     case $arg in
       --remove) remove=1 ;;
@@ -891,10 +1009,14 @@ cmd_instructions() {
   # A tool that is off stays out of the note even if its old output is still on disk.
   [[ $USE_CODEGRAPH == 1 && -d $root/.codegraph ]] && has_cg=1
   [[ $USE_GRAPHIFY == 1 && -f $root/graphify-out/graph.json ]] && has_gf=1
+  if [[ $remove == 0 && $USE_CODEBASE_MEMORY == 1 ]] && have "$cbm"; then
+    cbm_project_for "$root" || die "could not tell whether $cbm indexed this repo: $CBM_ERR"
+    [[ -n $CBM_PROJECT ]] && has_cm=1
+  fi
 
   if [[ $remove == 0 ]]; then
-    if [[ $has_cg == 1 || $has_gf == 1 ]]; then
-      block=$(instructions_block "$has_cg" "$has_gf")
+    if [[ $has_cg == 1 || $has_gf == 1 || $has_cm == 1 ]]; then
+      block=$(instructions_block "$has_cg" "$has_gf" "$has_cm")
     else
       reason=nograph
     fi

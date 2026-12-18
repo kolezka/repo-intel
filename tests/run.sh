@@ -68,6 +68,34 @@ fi
 exit 0
 EOF
 chmod +x "$work/fakebin/graphify"
+
+# Fake codebase-memory-mcp. Indexed repos are kept one root path per line in
+# $work/cbm.projects. Sentinels under $work:
+#   cbm.list-fail       list_projects exits 1 with an error message
+#   cbm.index-exit      exit code index_repository returns (default 0)
+#   cbm.index-status    status index_repository reports (default "indexed")
+cat > "$work/fakebin/codebase-memory-mcp" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$work/cbm.log"
+[ "\$1" = --version ] && { echo 'codebase-memory-mcp 0.0.0-fake'; exit 0; }
+[ "\$1" = cli ] || exit 0
+shift; [ "\$1" = --quiet ] && shift
+case \$1 in
+list_projects)
+  [ -f "$work/cbm.list-fail" ] && { echo 'admission conflict' >&2; exit 1; }
+  touch "$work/cbm.projects"
+  jq -Rn '{projects: [inputs | {name: ("p-" + (split("/") | last)), root_path: ., branch: "main"}]}' < "$work/cbm.projects" ;;
+index_repository)
+  [ "\$2" = --repo-path ] || exit 2
+  st=indexed; [ -f "$work/cbm.index-status" ] && st=\$(/bin/cat "$work/cbm.index-status")
+  ec=0; [ -f "$work/cbm.index-exit" ] && ec=\$(/bin/cat "$work/cbm.index-exit")
+  [ "\$st" = indexed ] && [ "\$ec" = 0 ] && printf '%s\n' "\$3" >> "$work/cbm.projects"
+  printf '{"project":"p","status":"%s","files_indexed":2,"nodes":3,"edges":4}\n' "\$st"
+  exit "\$ec" ;;
+esac
+exit 0
+EOF
+chmod +x "$work/fakebin/codebase-memory-mcp"
 export PATH="$work/fakebin:$PATH"
 
 # Fake installers, one per own directory so a test can compose an install-time
@@ -481,7 +509,7 @@ done
 
 echo "cli"
 
-jq -e '.userConfig | keys == ["backend", "base_url", "model", "tools"]' "$here/.claude-plugin/plugin.json" >/dev/null 2>&1
+jq -e '.userConfig | keys == ["backend", "base_url", "codebase_memory", "codegraph", "graphify", "model"]' "$here/.claude-plugin/plugin.json" >/dev/null 2>&1
 check "plugin configuration exposes no credential options" $? "got: $(jq -c '.userConfig | keys' "$here/.claude-plugin/plugin.json" 2>/dev/null)"
 
 out=$("$cli" help 2>&1)
@@ -507,7 +535,7 @@ cp "$r_other/.repo-intel.json" "$work/legacy-other-before.json"
 for repo in "$r" "$r_other"; do
   out=$(cd "$repo" && "$cli" config --show 2>&1); rc=$?
   check "legacy config is ignored in $repo" \
-    "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=both$' <<< "$out"; echo $?)" "rc=$rc out: $out"
+    "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=codegraph,graphify$' <<< "$out"; echo $?)" "rc=$rc out: $out"
 done
 check "different legacy files remain byte-for-byte unchanged" \
   "$(cmp -s "$work/legacy-before.json" "$r/.repo-intel.json" && cmp -s "$work/legacy-other-before.json" "$r_other/.repo-intel.json"; echo $?)" "legacy files changed"
@@ -534,7 +562,7 @@ mkdir -p "$work/other-profile"
 printf '%s\n' '{"pluginConfigs":{"repo-intel@kolezka":{"options":{"backend":"agent","tools":"graphify"}}}}' > "$work/other-profile/settings.json"
 out=$(cd "$r" && "$cli" config --show 2>&1); rc=$?
 check "selected marketplace entry wins over unrelated entry and profile" \
-  "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=both$' <<< "$out"; echo $?)" "rc=$rc out: $out"
+  "$([ "$rc" = 0 ] && grep -q 'backend=litellm' <<< "$out" && grep -q 'model=deepseek-v4-flash' <<< "$out" && grep -q ' tools=codegraph,graphify$' <<< "$out"; echo $?)" "rc=$rc out: $out"
 out=$(cd "$r" && CLAUDE_CONFIG_DIR="$work/other-profile" "$cli" config --show 2>&1); rc=$?
 check "CLAUDE_CONFIG_DIR selects a different profile" \
   "$([ "$rc" = 0 ] && grep -q 'backend=agent' <<< "$out" && grep -q ' tools=graphify$' <<< "$out"; echo $?)" "rc=$rc out: $out"
@@ -1302,7 +1330,7 @@ echo "tools"
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 r=$(new_repo tools-cfg)
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "tools defaults to both" "$(grep -q ' tools=both$' <<< "$out"; echo $?)" "got: $out"
+check "tools defaults to codegraph,graphify" "$(grep -q ' tools=codegraph,graphify$' <<< "$out"; echo $?)" "got: $out"
 (cd "$r" && "$cli" config --global --backend litellm --model m1 >/dev/null 2>&1)
 (cd "$r" && "$cli" config --global --tools codegraph >/dev/null 2>&1)
 jq -e '. == {"llm":{"backend":"litellm","model":"m1"},"tools":"codegraph"}' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null 2>&1
@@ -1353,7 +1381,7 @@ check "profile tools win over global tools" "$(grep -q ' tools=codegraph$' <<< "
 rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
 profile_options '{"tools":"inherit"}'
 out=$(cd "$r" && "$cli" config --show 2>&1)
-check "inherit without global tools defaults to both" "$(grep -q ' tools=both$' <<< "$out"; echo $?)" "got: $out"
+check "inherit without global tools defaults to codegraph,graphify" "$(grep -q ' tools=codegraph,graphify$' <<< "$out"; echo $?)" "got: $out"
 
 rm -f "$work/graphify.log" "$work/codegraph.log"
 profile_options '{"tools":"codegraph"}'
@@ -1437,6 +1465,152 @@ rm -f "$work/uv.log"
 (cd "$rs" && PATH=$(install_path bin-uv fakebin) "$cli" install graphify >/dev/null 2>&1)
 check "naming a tool installs it even when tools turns it off" \
   "$(grep -qx 'tool install graphifyy@latest' "$work/uv.log" 2>/dev/null; echo $?)" "uv: $(cat "$work/uv.log" 2>/dev/null)"
+cfg_reset
+
+echo "tool toggles"
+
+rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
+r=$(new_repo toggles)
+show_tools() { (cd "$r" && "$cli" config --show 2>&1 | sed -n 's/.* tools=//p'); }
+profile_options '{"codegraph":false,"graphify":false,"codebase_memory":true}'
+check "toggles select codebase-memory alone" "$([ "$(show_tools)" = codebase-memory ]; echo $?)" "got: $(show_tools)"
+profile_options '{"codebase_memory":true}'
+check "an unset toggle takes its default (codegraph and graphify on)" \
+  "$([ "$(show_tools)" = codegraph,graphify,codebase-memory ]; echo $?)" "got: $(show_tools)"
+profile_options '{"graphify":false}'
+check "a saved false turns the tool off instead of reading as unset" "$([ "$(show_tools)" = codegraph ]; echo $?)" "got: $(show_tools)"
+profile_options '{"tools":"graphify","codebase_memory":true}'
+check "toggles win over the legacy tools value" \
+  "$([ "$(show_tools)" = codegraph,graphify,codebase-memory ]; echo $?)" "got: $(show_tools)"
+printf '{"tools":"graphify"}\n' > "$XDG_CONFIG_HOME/repo-intel/config.json"
+profile_options '{"codegraph":true}'
+check "toggles win over the global tools value" "$([ "$(show_tools)" = codegraph,graphify ]; echo $?)" "got: $(show_tools)"
+rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
+profile_options '{"codegraph":false,"graphify":false,"codebase_memory":false}'
+rm -f "$work/codegraph.log" "$work/graphify.log" "$work/cbm.log"
+out=$(cd "$r" && "$cli" build 2>&1); rc=$?
+check "every toggle off fails the build before running anything" \
+  "$([ $rc != 0 ] && grep -q 'every tool is off' <<<"$out" && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ] && ! grep -q '^cli' "$work/cbm.log" 2>/dev/null; echo $?)" "rc=$rc out: $out"
+profile_options '{"codegraph":"yes"}'
+out=$(cd "$r" && "$cli" config --show 2>&1); rc=$?
+check "a toggle that is not true or false is an error" \
+  "$([ $rc != 0 ] && grep -q 'option codegraph must be true or false' <<<"$out"; echo $?)" "rc=$rc out: $out"
+
+profile_options '{"codebase_memory":false}'
+for case in 'codegraph, codebase-memory-mcp|codegraph,codebase-memory' 'all|codegraph,graphify,codebase-memory' 'graphify both|codegraph,graphify'; do
+  v=${case%|*} want=${case#*|}
+  got=$(cd "$r" && REPO_INTEL_TOOLS=$v "$cli" config --show 2>&1 | sed -n 's/.* tools=//p')
+  check "REPO_INTEL_TOOLS='$v' resolves to $want" "$([ "$got" = "$want" ]; echo $?)" "got: $got"
+done
+for v in 'codegraph,codgraph' '*' ','; do
+  out=$(cd "$r" && REPO_INTEL_TOOLS=$v "$cli" config --show 2>&1); rc=$?
+  check "REPO_INTEL_TOOLS='$v' is rejected" "$([ $rc != 0 ] && grep -q 'tools must be' <<<"$out"; echo $?)" "rc=$rc out: $out"
+done
+(cd "$r" && "$cli" config --global --tools 'codebase-memory-mcp,graphify' >/dev/null 2>&1); rc=$?
+check "global --tools stores the canonical list" \
+  "$([ $rc = 0 ] && jq -e '.tools == "graphify,codebase-memory"' "$XDG_CONFIG_HOME/repo-intel/config.json" >/dev/null; echo $?)" \
+  "rc=$rc got: $(cat "$XDG_CONFIG_HOME/repo-intel/config.json" 2>/dev/null)"
+rm -f "$XDG_CONFIG_HOME/repo-intel/config.json"
+
+# Claude reports defaults in inputs; only toggles listed in configured were saved.
+mkdir -p "$work/native2/bin" "$work/native2/profile/plugins"
+printf '%s\n' '{"plugins":{"repo-intel@kolezka":[{"scope":"user"}]}}' > "$work/native2/profile/plugins/installed_plugins.json"
+printf '%s\n' '{"pluginConfigs":{"repo-intel@kolezka":{"options":{"tools":"graphify"}}}}' > "$work/native2/profile/settings.json"
+cat > "$work/native2/bin/claude" <<'EOF'
+#!/bin/sh
+[ "$*" = 'plugin configure repo-intel@kolezka --json' ] || exit 2
+jq -n --argjson set "$(cat "$CLAUDE_CONFIG_DIR/configured")" \
+  '{inputs:{codegraph:true,graphify:true,codebase_memory:false,backend:"",model:"",base_url:""}, configured:$set}'
+EOF
+chmod +x "$work/native2/bin/claude"
+native2() { (cd "$r" && CLAUDE_CONFIG_DIR="$work/native2/profile" PATH="$work/native2/bin:$PATH" "$cli" config --show 2>&1 | sed -n 's/.* tools=//p'); }
+printf '[]' > "$work/native2/profile/configured"
+check "installed plugin: unsaved toggle defaults do not hide the legacy tools value" "$([ "$(native2)" = graphify ]; echo $?)" "got: $(native2)"
+printf '["codebase_memory"]' > "$work/native2/profile/configured"
+check "installed plugin: a saved toggle replaces the legacy tools value" "$([ "$(native2)" = codegraph,graphify ]; echo $?)" "got: $(native2)"
+
+echo "codebase-memory"
+
+rc_repo=$(new_repo cbm); rc_phys=$(cd "$rc_repo" && pwd -P)
+profile_options '{"codegraph":false,"graphify":false,"codebase_memory":true}'
+rm -f "$work/cbm.log" "$work/cbm.projects" "$work/codegraph.log" "$work/graphify.log"
+out=$(cd "$rc_repo" && "$cli" build 2>&1); rc=$?
+check "build indexes the repo's physical path with index_repository" \
+  "$([ $rc = 0 ] && grep -qxF "cli --quiet index_repository --repo-path $rc_phys" "$work/cbm.log" && grep -q 'codebase-memory: 2 files, 3 nodes, 4 edges' <<<"$out" && [ ! -e "$work/codegraph.log" ] && [ ! -e "$work/graphify.log" ]; echo $?)" \
+  "rc=$rc out: $out; log: $(cat "$work/cbm.log" 2>/dev/null)"
+printf '3' > "$work/cbm.index-exit"
+out=$(cd "$rc_repo" && "$cli" build 2>&1); rc=$?
+check "a failing index_repository fails the build" "$([ $rc != 0 ] && grep -q 'index_repository failed (exit 3' <<<"$out"; echo $?)" "rc=$rc out: $out"
+rm -f "$work/cbm.index-exit"; printf 'error' > "$work/cbm.index-status"
+out=$(cd "$rc_repo" && "$cli" build 2>&1); rc=$?
+check "index_repository exiting 0 without status indexed still fails the build" \
+  "$([ $rc != 0 ] && grep -q 'status error' <<<"$out"; echo $?)" "rc=$rc out: $out"
+rm -f "$work/cbm.index-status"
+
+mkdir -p "$work/bin-nocbm"
+ln -sf "$work/fakebin/codegraph" "$work/bin-nocbm/codegraph"; ln -sf "$(command -v jq)" "$work/bin-nocbm/jq"
+out=$(cd "$rc_repo" && PATH="$work/bin-nocbm:/usr/bin:/bin" "$cli" build 2>&1); rc=$?
+check "codebase-memory alone and missing fails the build" "$([ $rc != 0 ] && grep -q 'codebase-memory-mcp missing' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rc_repo" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=codegraph,codebase-memory "$cli" build 2>&1); rc=$?
+check "codebase-memory missing next to another tool is skipped, not fatal" \
+  "$([ $rc = 0 ] && grep -q 'codebase-memory-mcp missing, skipped' <<<"$out"; echo $?)" "rc=$rc out: $out"
+out=$(cd "$rc_repo" && PATH="$work/bin-nocbm:/usr/bin:/bin" "$cli" setup 2>&1); rc=$?
+check "setup with codebase-memory on and missing stops before changing anything" \
+  "$([ $rc != 0 ] && grep -q 'codebase-memory-mcp missing' <<<"$out" && [ ! -e "$rc_repo/.gitignore" ]; echo $?)" "rc=$rc out: $out"
+
+out=$(cd "$rc_repo" && "$cli" doctor 2>&1)
+check "doctor reports the repo's codebase-memory project" "$(grep -qE "^  codebase-memory +indexed as p-cbm$" <<<"$out"; echo $?)" "got: $out"
+check "doctor reports the MCP server as not registered" "$(grep -qE '^  cbm-mcp +not registered for Claude Code' <<<"$out"; echo $?)" "got: $out"
+jq -n '{mcpServers: {"codebase-memory-mcp": {command: "codebase-memory-mcp"}}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+out=$(cd "$rc_repo" && "$cli" doctor 2>&1)
+check "doctor finds the MCP server in .claude.json" "$(grep -qE "^  cbm-mcp +$CLAUDE_CONFIG_DIR/.claude.json$" <<<"$out"; echo $?)" "got: $out"
+rm -f "$CLAUDE_CONFIG_DIR/.claude.json"
+jq '. + {enabledPlugins: {"codebase-memory@codebase-memory": true}}' "$CLAUDE_CONFIG_DIR/settings.json" > "$work/s.json" && mv "$work/s.json" "$CLAUDE_CONFIG_DIR/settings.json"
+out=$(cd "$rc_repo" && "$cli" doctor 2>&1)
+check "doctor finds the MCP server from the codebase-memory plugin" "$(grep -qE '^  cbm-mcp +plugin codebase-memory@codebase-memory$' <<<"$out"; echo $?)" "got: $out"
+profile_options '{"codegraph":false,"graphify":false,"codebase_memory":true}'
+rcn=$(new_repo cbm-none)
+out=$(cd "$rcn" && "$cli" doctor 2>&1)
+check "doctor reports a repo codebase-memory never indexed" "$(grep -qE '^  codebase-memory +not indexed \(run: repo-intel build\)$' <<<"$out"; echo $?)" "got: $out"
+touch "$work/cbm.list-fail"
+out=$(cd "$rc_repo" && "$cli" doctor 2>&1); rc=$?
+check "doctor reports a failing codebase-memory CLI as unknown, not as not indexed, and exits nonzero" \
+  "$([ $rc != 0 ] && grep -qE '^  codebase-memory +unknown, codebase-memory-mcp cli failed: admission conflict$' <<<"$out"; echo $?)" "rc=$rc got: $out"
+out=$(cd "$rc_repo" && "$cli" instructions 2>&1); rc=$?
+check "instructions stop when the codebase-memory CLI fails" "$([ $rc != 0 ] && [ ! -e "$rc_repo/AGENTS.md" ]; echo $?)" "rc=$rc out: $out"
+rm -f "$work/cbm.list-fail"
+out=$(cd "$rc_repo" && REPO_INTEL_TOOLS=graphify "$cli" doctor 2>&1)
+check "doctor marks codebase-memory off and skips its CLI" \
+  "$(grep -qE '^  codebase-memory +off \(tools=graphify\)$' <<<"$out" && ! grep -q cbm-mcp <<<"$out"; echo $?)" "got: $out"
+
+(cd "$rc_repo" && "$cli" instructions >/dev/null 2>&1); rc=$?
+check "instructions describe codebase-memory for an indexed repo" \
+  "$([ $rc = 0 ] && grep -q 'use codebase-memory-mcp' "$rc_repo/AGENTS.md" && grep -q 'index_repository --repo-path' "$rc_repo/AGENTS.md" && ! grep -q 'use codegraph\|use graphify\|Refresh when stale' "$rc_repo/AGENTS.md"; echo $?)" \
+  "rc=$rc got: $(cat "$rc_repo/AGENTS.md" 2>/dev/null)"
+(cd "$rc_repo" && REPO_INTEL_TOOLS=codegraph "$cli" instructions >/dev/null 2>&1)
+check "instructions drop codebase-memory once it is off" \
+  "$(! grep -q codebase-memory "$rc_repo/AGENTS.md" 2>/dev/null; echo $?)" "got: $(cat "$rc_repo/AGENTS.md" 2>/dev/null)"
+
+mkdir -p "$work/bin-claude" "$work/bin-jq"
+ln -sf "$(command -v jq)" "$work/bin-jq/jq"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/claude.log"\n' "$work" > "$work/bin-claude/claude"; chmod +x "$work/bin-claude/claude"
+rm -f "$work/pnpm.log" "$work/claude.log" "$work/uv.log"
+out=$(cd "$rc_repo" && PATH=$(install_path bin-jq bin-pnpm bin-uv bin-claude) "$cli" install 2>&1); rc=$?
+check "bare install with only codebase-memory on installs it and registers the MCP server" \
+  "$([ $rc = 0 ] && [ "$(cat "$work/pnpm.log")" = 'add -g codebase-memory-mcp@latest' ] && [ ! -e "$work/uv.log" ] && grep -qx 'mcp add --scope user codebase-memory-mcp -- codebase-memory-mcp' "$work/claude.log"; echo $?)" \
+  "rc=$rc out: $out; pnpm: $(cat "$work/pnpm.log" 2>/dev/null); claude: $(cat "$work/claude.log" 2>/dev/null)"
+rm -f "$work/pnpm.log" "$work/claude.log"
+out=$(cd "$rc_repo" && PATH=$(install_path bin-pnpm bin-claude fakebin) "$cli" install codebase-memory 2>&1); rc=$?
+check "install never adds a second codebase-memory-mcp next to one on PATH" \
+  "$([ $rc = 0 ] && [ ! -e "$work/pnpm.log" ] && grep -q 'already installed: codebase-memory-mcp 0.0.0-fake' <<<"$out" && [ -s "$work/claude.log" ]; echo $?)" "rc=$rc out: $out"
+jq -n '{mcpServers: {"codebase-memory-mcp": {command: "codebase-memory-mcp"}}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+rm -f "$work/claude.log"
+out=$(cd "$rc_repo" && PATH=$(install_path bin-claude fakebin) "$cli" install codebase-memory 2>&1); rc=$?
+check "install leaves an existing MCP registration alone" \
+  "$([ $rc = 0 ] && [ ! -e "$work/claude.log" ] && grep -q 'MCP server already registered' <<<"$out"; echo $?)" "rc=$rc out: $out"
+rm -f "$CLAUDE_CONFIG_DIR/.claude.json"
+out=$("$cli" install codebase 2>&1); rc=$?
+check "install rejects an unknown target" "$([ $rc != 0 ] && grep -q 'unknown target: codebase' <<<"$out"; echo $?)" "rc=$rc out: $out"
 cfg_reset
 
 echo "graphify contract (real binary)"

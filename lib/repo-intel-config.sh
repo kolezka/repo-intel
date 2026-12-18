@@ -1,7 +1,8 @@
 # repo-intel config precedence, shared by bin/repo-intel (bash) and the build guard hook (sh).
-# POSIX sh, needs jq. Callers set the profile options first (RI_P_TOOLS, RI_P_BACKEND,
-# RI_P_MODEL, RI_P_BASE_URL, RI_P_SRC), each possibly empty. Nothing here reads or
-# writes a repository file.
+# POSIX sh, needs jq. Callers set the profile options first (RI_P_BACKEND, RI_P_MODEL,
+# RI_P_BASE_URL, RI_P_SRC; for tools RI_P_CODEGRAPH, RI_P_GRAPHIFY, RI_P_CODEBASE_MEMORY,
+# each "true", "false" or "" when unset, and the legacy RI_P_TOOLS), each possibly empty.
+# Nothing here reads or writes a repository file.
 
 ri_us=$(printf '\037')
 ri_global_file() { printf '%s/repo-intel/config.json' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
@@ -52,23 +53,78 @@ ri_resolve_llm() {
   return 0
 }
 
-# Sets RI_TOOLS and RI_TOOLS_SRC independently of the LLM group: REPO_INTEL_TOOLS, else
-# the profile unless it is empty or "inherit", else the --global store, else both.
-# An unknown value is an error so a typo never silently turns a tool off.
+# Canonical tool names, in the order a tools list is printed.
+ri_tools_help='a comma list of codegraph, graphify and codebase-memory (or both, all)'
+
+# Joins the ri_cg/ri_gf/ri_cm flags into RI_TOOLS and RI_USE_*. Returns 1 if all are off.
+ri_set_tools() {
+  RI_USE_CODEGRAPH=$ri_cg RI_USE_GRAPHIFY=$ri_gf RI_USE_CODEBASE_MEMORY=$ri_cm RI_TOOLS=''
+  [ "$ri_cg" = 1 ] && RI_TOOLS=codegraph
+  [ "$ri_gf" = 1 ] && RI_TOOLS=${RI_TOOLS:+$RI_TOOLS,}graphify
+  [ "$ri_cm" = 1 ] && RI_TOOLS=${RI_TOOLS:+$RI_TOOLS,}codebase-memory
+  [ -n "$RI_TOOLS" ]
+}
+
+# Parses a tools value: names separated by commas or spaces, "both" (codegraph and
+# graphify) or "all". codebase-memory-mcp is accepted for codebase-memory. Returns 1 on
+# an unknown name or an empty list, so a typo never silently turns a tool off.
+ri_parse_tools() {
+  ri_cg=0 ri_gf=0 ri_cm=0
+  # Only these characters, so the unquoted loop below can never glob.
+  case $1 in *[!a-z,\ -]*|'') return 1 ;; esac
+  for ri_t in $(printf '%s' "$1" | tr ',' ' '); do
+    case $ri_t in
+      codegraph) ri_cg=1 ;;
+      graphify) ri_gf=1 ;;
+      codebase-memory|codebase-memory-mcp) ri_cm=1 ;;
+      both) ri_cg=1 ri_gf=1 ;;
+      all) ri_cg=1 ri_gf=1 ri_cm=1 ;;
+      *) return 1 ;;
+    esac
+  done
+  ri_set_tools
+}
+
+# Sets RI_TOOLS (canonical list), RI_USE_CODEGRAPH, RI_USE_GRAPHIFY, RI_USE_CODEBASE_MEMORY
+# and RI_TOOLS_SRC, independently of the LLM group. First match wins: REPO_INTEL_TOOLS,
+# the profile toggles if any is set (an unset one takes its default: codegraph and
+# graphify on, codebase-memory off), the legacy profile tools value unless empty or
+# "inherit", the --global store, else codegraph and graphify.
 ri_resolve_tools() {
   RI_ERR='' RI_TOOLS='' RI_TOOLS_SRC=''
   if [ -n "${REPO_INTEL_TOOLS:-}" ]; then
-    RI_TOOLS=$REPO_INTEL_TOOLS RI_TOOLS_SRC=REPO_INTEL_TOOLS
-  elif [ -n "${RI_P_TOOLS:-}" ] && [ "$RI_P_TOOLS" != inherit ]; then
-    RI_TOOLS=$RI_P_TOOLS RI_TOOLS_SRC=${RI_P_SRC:-plugin options}
+    RI_TOOLS_SRC=REPO_INTEL_TOOLS
+    ri_parse_tools "$REPO_INTEL_TOOLS" && return 0
+    RI_ERR="tools must be $ri_tools_help (got \"$REPO_INTEL_TOOLS\" from $RI_TOOLS_SRC)"; return 1
+  fi
+  if [ -n "${RI_P_CODEGRAPH:-}${RI_P_GRAPHIFY:-}${RI_P_CODEBASE_MEMORY:-}" ]; then
+    RI_TOOLS_SRC=${RI_P_SRC:-plugin options}
+    ri_cg=1 ri_gf=1 ri_cm=0
+    for ri_kv in "codegraph=${RI_P_CODEGRAPH:-}" "graphify=${RI_P_GRAPHIFY:-}" "codebase_memory=${RI_P_CODEBASE_MEMORY:-}"; do
+      ri_v=${ri_kv#*=}
+      case $ri_v in
+        true) ri_b=1 ;;
+        false) ri_b=0 ;;
+        '') continue ;;
+        *) RI_ERR="option ${ri_kv%%=*} must be true or false (got \"$ri_v\" from $RI_TOOLS_SRC)"; return 1 ;;
+      esac
+      case ${ri_kv%%=*} in
+        codegraph) ri_cg=$ri_b ;;
+        graphify) ri_gf=$ri_b ;;
+        codebase_memory) ri_cm=$ri_b ;;
+      esac
+    done
+    ri_set_tools && return 0
+    RI_ERR="every tool is off in $RI_TOOLS_SRC; turn at least one on with /plugin configure"; return 1
+  fi
+  if [ -n "${RI_P_TOOLS:-}" ] && [ "$RI_P_TOOLS" != inherit ]; then
+    ri_tools_value=$RI_P_TOOLS RI_TOOLS_SRC="${RI_P_SRC:-plugin options}, legacy tools"
   else
     ri_read_global || return 1
-    if [ -n "$RI_G_TOOLS" ]; then RI_TOOLS=$RI_G_TOOLS RI_TOOLS_SRC=$(ri_global_file)
-    else RI_TOOLS=both RI_TOOLS_SRC=default; fi
+    if [ -n "$RI_G_TOOLS" ]; then ri_tools_value=$RI_G_TOOLS RI_TOOLS_SRC=$(ri_global_file)
+    else ri_tools_value=both RI_TOOLS_SRC=default; fi
   fi
-  case $RI_TOOLS in
-    codegraph|graphify|both) return 0 ;;
-  esac
-  RI_ERR="tools must be codegraph, graphify or both (got \"$RI_TOOLS\" from $RI_TOOLS_SRC)"
+  ri_parse_tools "$ri_tools_value" && return 0
+  RI_ERR="tools must be $ri_tools_help (got \"$ri_tools_value\" from $RI_TOOLS_SRC)"
   return 1
 }

@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Use when the user asks to set up, install, enable or configure codegraph and graphify in a repository, to choose the LLM backend (LiteLLM, Ollama, OpenAI-compatible, Claude, Gemini, or the current agent CLI) that builds the graphify graph, or to remove the old global graphify/codegraph hooks this plugin replaces.
+description: Use when the user asks to set up, install, enable or configure codegraph, graphify or codebase-memory-mcp in a repository, to choose which of them a repo uses, to choose the LLM backend (LiteLLM, Ollama, OpenAI-compatible, Claude, Gemini, or the current agent CLI) that builds the graphify graph, or to remove the old global graphify/codegraph hooks this plugin replaces.
 ---
 
 # repo-intel setup
@@ -9,13 +9,15 @@ The CLI is `repo-intel` (on PATH while the plugin is enabled; otherwise
 `${CLAUDE_PLUGIN_ROOT}/bin/repo-intel`). Run every step from the repository root.
 
 1. `repo-intel doctor`. Read the report, then act only on what it lists. Its
-   `tools` line says which tools the repo uses. If the user wants only one,
-   direct them to **Graph tools** in `/plugin configure repo-intel@kolezka`.
-   The choice applies to every repo using that Claude profile. For one run only,
-   use `REPO_INTEL_TOOLS=codegraph` or `graphify`. A tool marked "not used" is not missing.
-2. Missing `graphify` or `codegraph`: ask the user before installing, then run
-   `repo-intel install`. It uses uv or pipx for graphify and pnpm or npm for
-   codegraph. It also imports this plugin's routing note into the global
+   `tools` line says which tools the repo uses. To change them, direct the user
+   to the **Use codegraph**, **Use graphify** and **Use codebase-memory-mcp**
+   toggles in `/plugin configure repo-intel@kolezka`. The choice applies to every
+   repo using that Claude profile. For one run only, use for example
+   `REPO_INTEL_TOOLS=codegraph,codebase-memory`. A tool marked "off" is not missing.
+2. Missing `graphify`, `codegraph` or `codebase-memory-mcp`: ask the user before
+   installing, then run `repo-intel install`. It uses uv or pipx for graphify and
+   pnpm or npm for codegraph and codebase-memory-mcp, and registers the
+   codebase-memory-mcp MCP server for Claude Code (the user restarts Claude to load it). It also imports this plugin's routing note into the global
    `CLAUDE.md`; `repo-intel install claude-md` does only that step. Missing `jq`:
    tell the user, since the build guard hook stays off without it.
 3. Backend unset: ask which backend builds the graph. Offer the providers from
