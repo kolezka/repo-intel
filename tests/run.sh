@@ -1687,6 +1687,10 @@ out=$(cd "$rq" && "$cli" build 2>&1); rc=$?
 check "build refuses to update an index that is not the repo's own" \
   "$([ $rc != 0 ] && grep -q "qmd is not using" <<<"$out" && ! grep -q '|update$' <(grep -F "$rq_phys|" "$work/qmd.log" | tail -1); echo $?)" "rc=$rc out: $out"
 rm -f "$work/qmd.foreign"
+rqd=$(new_repo my.docs); printf '# D\n' > "$rqd/d.md"; rm -f "$work/qmd.log"
+out=$(cd "$rqd" && REPO_INTEL_TOOLS=qmd "$cli" build 2>&1); rc=$?
+check "a repo name with other characters becomes a clean collection name" \
+  "$([ $rc = 0 ] && grep -q '|collection add . --name my-docs$' "$work/qmd.log"; echo $?)" "rc=$rc out: $out"
 rqn=$(new_repo qmd-none)
 out=$(cd "$rqn" && "$cli" doctor 2>&1)
 check "doctor reports a repo without a qmd index" "$(grep -qE '^  qmd-index +none \(run: repo-intel build\)$' <<<"$out"; echo $?)" "got: $out"

@@ -578,7 +578,7 @@ build_qmd() {
   fi
   out=$(cd "$root" && qmd collection list 2>&1) || die "qmd collection list failed: ${out:0:300}"
   if grep -q '^No collections found' <<<"$out"; then
-    name=$(basename "$root" | tr -c 'A-Za-z0-9_-\n' '-')
+    name=$(basename "$root" | tr -c 'A-Za-z0-9_\n-' '-')
     info "qmd collection add . --name $name"
     (cd "$root" && qmd collection add . --name "$name") || die "qmd collection add failed"
   fi
