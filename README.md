@@ -1,8 +1,10 @@
 # repo-intel
 
-Claude Code plugin that installs [codegraph](https://www.npmjs.com/package/@colbymchenry/codegraph)
-and [graphify](https://github.com/safishamsi/graphify) in a repository, keeps both graphs
-fresh, and routes the agent to the right one. graphify's semantic extraction runs on an
+Claude Code plugin that installs [codegraph](https://www.npmjs.com/package/@colbymchenry/codegraph),
+[graphify](https://github.com/safishamsi/graphify) and, optionally,
+[codebase-memory-mcp](https://www.npmjs.com/package/codebase-memory-mcp) and
+[qmd](https://github.com/tobi/qmd) (local search over the repo's Markdown) in a repository,
+keeps the graphs fresh, and routes the agent to the right one. graphify's semantic extraction runs on an
 LLM backend you choose (LiteLLM, Ollama, any OpenAI- or Anthropic-compatible endpoint)
 instead of Claude Code subagents.
 
@@ -20,6 +22,7 @@ Then, in the repository: `/repo-intel:setup`, or by hand:
 ```bash
 repo-intel doctor
 repo-intel install                       # install or upgrade to latest: graphify via uv/pipx, codegraph via pnpm/npm,
+                                         # codebase-memory-mcp and qmd via pnpm/npm when they are on,
                                          # and import this plugin's CLAUDE.md from the global one
 repo-intel config --show                 # inspect the effective backend, model, base URL and tools
 repo-intel setup                         # index, .gitignore, graphify git hooks, first build
@@ -113,31 +116,71 @@ Skills: `/repo-intel:setup`, `/repo-intel:build`, `/repo-intel:route` (which too
 
 ## Configure the plugin
 
-In Claude Code, run `/plugin configure repo-intel@kolezka`. If you installed from a different marketplace, use the ID shown in `/plugin`. The four options apply to **every repository in this Claude profile**:
+In Claude Code, run `/plugin configure repo-intel@kolezka`. If you installed from a different marketplace, use the ID shown in `/plugin`. The options apply to **every repository in this Claude profile**:
 
 | Field | What to enter |
 |---|---|
-| Graph tools (`tools`) | `codegraph`, `graphify`, or `both`. `inherit` uses the machine-wide setting, or `both` if none is set. |
+| Use codegraph (`codegraph`) | On by default. Code structure index, no LLM. |
+| Use graphify (`graphify`) | On by default. Knowledge graph of code and docs, built on the backend below. |
+| Use codebase-memory-mcp (`codebase_memory`) | Off by default. Local code graph served over MCP, no LLM. |
+| Use qmd (`qmd`) | Off by default. Local hybrid search (keywords, vectors, reranking) over the repo's Markdown, served over MCP. |
 | Graphify backend (`backend`) | A built-in backend or your graphify provider name. Leave blank for the machine-wide backend, or code-only indexing if none is set. |
 | Model (`model`) | Optional model name for the selected backend. |
 | Base URL (`base_url`) | Optional endpoint for `openai`, `claude`, or `ollama`. Keep API keys in the environment. |
 
-Follow Claude's reload or restart prompt, then run `repo-intel config --show` to see the effective settings. For one command, `REPO_INTEL_TOOLS` overrides the tools selection independently of the backend. Use Claude Code 2.1.285 or later for the native configuration flow, including the CLI's read-only `claude plugin configure --json` lookup.
+Follow Claude's reload or restart prompt, then run `repo-intel config --show` to see the effective settings. For one command, `REPO_INTEL_TOOLS` overrides the three toggles independently of the backend: a comma list of `codegraph`, `graphify`, `codebase-memory` and `qmd`, or `both` (codegraph and graphify) or `all`. An unknown name is an error, never a silently dropped tool.
 
-The tool that is off is skipped everywhere: a bare `install` does not install it
-(`install graphify` or `install codegraph` still does), `setup` neither indexes it nor
+Until you save one of the toggles, an older profile's **Graph tools** value (`tools`) and the machine-wide `repo-intel config --global --tools` still apply. Once any toggle is saved, the toggles decide and an unsaved toggle keeps its default. Turning every tool off is an error. Use Claude Code 2.1.285 or later for the native configuration flow, including the CLI's read-only `claude plugin configure --json` lookup.
+
+A tool that is off is skipped everywhere: a bare `install` does not install it
+(`install graphify`, `install codegraph`, `install codebase-memory` or `install qmd` still does), `setup` neither indexes it nor
 adds its `.gitignore` entry nor installs its git hooks, `build` does not run it,
 `doctor` reports it as off instead of missing, and `instructions` leaves it out of the
 note even if its old output is still on disk. Turning graphify off after it was set up
 leaves its git hooks rebuilding the graph on every commit: `doctor` reports them, and the
 next `setup` removes them with `graphify hook uninstall`, which keeps any other content in
-the hook files. With `tools=codegraph`, a missing
-`codegraph` fails the build rather than doing nothing. The build guard hook does not
-read `tools`.
+the hook files. When the only tool that is on is missing, the build fails rather than doing nothing.
+The build guard hook does not read the tool selection.
+
+### codebase-memory-mcp
+
+`build` runs `codebase-memory-mcp cli index_repository --repo-path <repo>` and fails
+unless it exits 0 and reports `status: indexed`. The index lives in the tool's own cache
+(`~/.cache/codebase-memory-mcp/`), so `setup` adds nothing to `.gitignore` and no git
+hooks for it; rebuild with `repo-intel build`. Next to another tool, a missing
+`codebase-memory-mcp` is skipped with a message; alone, it fails the build.
+
+`install` adds `codebase-memory-mcp@latest` with pnpm or npm only when none is on PATH,
+because the tool refuses to run two different versions side by side. It then registers
+the MCP server for Claude Code with `claude mcp add --scope user codebase-memory-mcp --
+codebase-memory-mcp`, unless `~/.claude.json`, the repo's `.mcp.json` or the official
+`codebase-memory` plugin already provides it. It never runs the tool's own `install`
+command, which also edits agent configs, hooks and your shell profile.
+
+`doctor` shows the repo's project name (`indexed as ...`), `not indexed`, or `unknown`
+with the error when the CLI fails, and where the MCP server is registered.
+
+### qmd
+
+qmd indexes the repo's Markdown (`**/*.md`) into a project-local index in `.qmd/`, which
+`setup` adds to `.gitignore` (its `index.yml` holds this checkout's absolute path). The
+first `build` runs `qmd init` and `qmd collection add . --name <repo folder>`; every
+build then runs `qmd update` and `qmd embed` from the repo root. Collections you add
+yourself are kept. The build fails if any step fails, if `qmd status` reports an index
+other than the repo's own `.qmd/` (for example a parent folder's), or if documents are
+left without vectors. The first embed downloads qmd's embedding model (about 300 MB)
+into its cache; `qmd query` later also loads its reranking and query-expansion models.
+
+`install` adds `@tobilu/qmd@latest` with pnpm or npm only when no `qmd` is on PATH (it is
+often installed with bun) and registers `claude mcp add --scope user qmd -- qmd mcp`,
+unless a server named `qmd` or the official `qmd` plugin is already there. Claude Code
+starts MCP servers in the project folder, so the one server answers from each repo's own
+`.qmd/`. `doctor` shows the number of indexed documents, how many still need
+embeddings, and where the MCP server is registered.
 
 ### Migrating from `.repo-intel.json`
 
-Open the dialog once in the profile you want to configure. Copy `tools` to **Graph tools**, and `llm.backend`, `llm.model`, `llm.base_url` to **Graphify backend**, **Model**, **Base URL**. If your repos disagree, choose the settings you want for this profile. Nothing imports or deletes the old files; the CLI and hook ignore them. An old unscoped `repo-intel config --backend ...` or `--tools ...` command now reports how to configure the plugin instead of silently changing every repo.
+Open the dialog once in the profile you want to configure. Turn the **Use** toggles on to match the old `tools` value, and `llm.backend`, `llm.model`, `llm.base_url` to **Graphify backend**, **Model**, **Base URL**. If your repos disagree, choose the settings you want for this profile. Nothing imports or deletes the old files; the CLI and hook ignore them. An old unscoped `repo-intel config --backend ...` or `--tools ...` command now reports how to configure the plugin instead of silently changing every repo.
 
 ## LLM backend
 
