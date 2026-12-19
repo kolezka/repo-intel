@@ -21,11 +21,11 @@ Then, in the repository: `/repo-intel:setup`, or by hand:
 
 ```bash
 repo-intel doctor
-repo-intel install                       # install or upgrade to latest: graphify via uv/pipx, codegraph via pnpm/npm,
-                                         # codebase-memory-mcp and qmd via pnpm/npm when they are on,
-                                         # and import this plugin's CLAUDE.md from the global one
+repo-intel setup                         # install, index, .gitignore, graphify git hooks, first build
+repo-intel install                       # only the install step: upgrade to latest, graphify as graphifyy[all] via uv/pipx,
+                                         # codegraph via pnpm/npm, codebase-memory-mcp and qmd via pnpm/npm
+                                         # when they are on, and import this plugin's CLAUDE.md from the global one
 repo-intel config --show                 # inspect the effective backend, model, base URL and tools
-repo-intel setup                         # index, .gitignore, graphify git hooks, first build
 repo-intel instructions                  # CLAUDE.md/AGENTS.md note so agents without this plugin use the graphs too
 repo-intel migrate-hooks                 # dry run: old global hooks this plugin replaces
 ```
@@ -133,7 +133,7 @@ Follow Claude's reload or restart prompt, then run `repo-intel config --show` to
 Until you save one of the toggles, an older profile's **Graph tools** value (`tools`) and the machine-wide `repo-intel config --global --tools` still apply. Once any toggle is saved, the toggles decide and an unsaved toggle keeps its default. Turning every tool off is an error. Use Claude Code 2.1.285 or later for the native configuration flow, including the CLI's read-only `claude plugin configure --json` lookup.
 
 A tool that is off is skipped everywhere: a bare `install` does not install it
-(`install graphify`, `install codegraph`, `install codebase-memory` or `install qmd` still does), `setup` neither indexes it nor
+(`install graphify`, `install codegraph`, `install codebase-memory` or `install qmd` still does), `setup` neither installs nor indexes it nor
 adds its `.gitignore` entry nor installs its git hooks, `build` does not run it,
 `doctor` reports it as off instead of missing, and `instructions` leaves it out of the
 note even if its old output is still on disk. Turning graphify off after it was set up

@@ -157,6 +157,10 @@ fi
 exit 0
 EOF
 chmod +x "$work/bin-pipx/pipx"
+mkdir -p "$work/bin-claude"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/claude.log"\n' "$work" > "$work/bin-claude/claude"; chmod +x "$work/bin-claude/claude"
+# setup runs install, so every test that runs setup on the default PATH needs these.
+export PATH="$work/bin-uv:$work/bin-pnpm:$work/bin-claude:$PATH"
 install_path() { # space-separated dirs under $work to expose, e.g. "bin-uv fakebin"
   local p="/usr/bin:/bin" d
   for d in "$@"; do p="$work/$d:$p"; done
@@ -723,25 +727,19 @@ echo "install"
 rm -f "$work/uv.log"
 out=$(PATH=$(install_path bin-uv fakebin) "$cli" install graphify 2>&1)
 check "uv present: installs the latest, upgrading over an existing fake graphify" \
-  "$(grep -qx 'tool install graphifyy@latest' "$work/uv.log" 2>/dev/null; echo $?)" "got: $(cat "$work/uv.log" 2>/dev/null); output: $out"
+  "$(grep -qxF 'tool install graphifyy[all]@latest' "$work/uv.log" 2>/dev/null; echo $?)" "got: $(cat "$work/uv.log" 2>/dev/null); output: $out"
 
 rm -f "$work/pipx.log" "$work/pipx.list"
 out=$(PATH=$(install_path bin-pipx) "$cli" install graphify 2>&1)
-check "pipx present, graphify unmanaged and absent: pipx install" \
-  "$(grep -qx 'install graphifyy' "$work/pipx.log" 2>/dev/null; echo $?)" "got: $(cat "$work/pipx.log" 2>/dev/null); output: $out"
+check "pipx present, graphify absent: pipx install --force with [all]" \
+  "$(grep -qxF 'install --force graphifyy[all]' "$work/pipx.log" 2>/dev/null; echo $?)" "got: $(cat "$work/pipx.log" 2>/dev/null); output: $out"
 
+# pipx upgrade keeps the first install's extras, so a managed venv without [all] must be rebuilt.
 rm -f "$work/pipx.log"
 printf 'graphifyy 0.9.0\n' > "$work/pipx.list"
 out=$(PATH=$(install_path bin-pipx fakebin) "$cli" install graphify 2>&1)
-check "pipx present, pipx list shows graphifyy: pipx upgrade" \
-  "$(grep -qx 'upgrade graphifyy' "$work/pipx.log" 2>/dev/null; echo $?)" "got: $(cat "$work/pipx.log" 2>/dev/null); output: $out"
-rm -f "$work/pipx.list"
-
-rm -f "$work/pipx.log"
-printf 'otherpkg 1.0.0\n' > "$work/pipx.list"
-out=$(PATH=$(install_path bin-pipx fakebin) "$cli" install graphify 2>&1)
-check "pipx present, graphify on PATH but not pipx-managed (e.g. brew): pipx install, not upgrade" \
-  "$(grep -qx 'install graphifyy' "$work/pipx.log" 2>/dev/null; echo $?)" "got: $(cat "$work/pipx.log" 2>/dev/null); output: $out"
+check "pipx already manages graphifyy: reinstall with [all], never a bare upgrade" \
+  "$(grep -qxF 'install --force graphifyy[all]' "$work/pipx.log" && ! grep -q '^upgrade' "$work/pipx.log"; echo $?)" "got: $(cat "$work/pipx.log" 2>/dev/null); output: $out"
 rm -f "$work/pipx.list"
 
 rm -f "$work/pnpm.log"
@@ -985,8 +983,17 @@ check "--remove on a file with no block leaves it untouched" \
   "$(grep -qx 'repo-intel: CLAUDE.md: unchanged' <<<"$out" && grep -qxF 'nothing to remove here' "$r/CLAUDE.md"; echo $?)" "got: $out"
 
 r=$(new_repo instr-setup)
+rm -f "$work/uv.log" "$work/pnpm.log"
 out=$(cd "$r" && "$cli" setup 2>&1); rc=$?
 check "setup runs install, build and instructions in order without failing" "$([ "$rc" = 0 ]; echo $?)" "exit code was $rc; output: $out"
+check "setup installs the latest graphify[all] and codegraph itself, no separate install step" \
+  "$(grep -qxF 'tool install graphifyy[all]@latest' "$work/uv.log" 2>/dev/null && grep -qx 'add -g @colbymchenry/codegraph@latest' "$work/pnpm.log" 2>/dev/null; echo $?)" \
+  "uv: $(cat "$work/uv.log" 2>/dev/null); pnpm: $(cat "$work/pnpm.log" 2>/dev/null)"
+r2=$(new_repo setup-offpath)
+mkdir -p "$work/bin-offpath"; ln -sf "$(command -v jq)" "$work/bin-offpath/jq"; ln -sf "$(command -v git)" "$work/bin-offpath/git"
+out=$(cd "$r2" && PATH=$(install_path bin-offpath bin-uv bin-pnpm) "$cli" setup 2>&1); rc=$?
+check "setup names PATH when an installer succeeds but leaves the binary off PATH" \
+  "$([ $rc != 0 ] && grep -q 'not on PATH after installing it' <<<"$out" && [ ! -e "$r2/.gitignore" ]; echo $?)" "rc=$rc out: $out"
 grep -qF '<!-- repo-intel:begin -->' "$r/CLAUDE.md" 2>/dev/null
 check "setup writes the managed block into CLAUDE.md" $? "got: $(cat "$r/CLAUDE.md" 2>/dev/null)"
 grep -qF '<!-- repo-intel:begin -->' "$r/AGENTS.md" 2>/dev/null
@@ -1497,7 +1504,7 @@ check "tools=codegraph: bare install skips graphify" \
 rm -f "$work/uv.log"
 (cd "$rs" && PATH=$(install_path bin-uv fakebin) "$cli" install graphify >/dev/null 2>&1)
 check "naming a tool installs it even when tools turns it off" \
-  "$(grep -qx 'tool install graphifyy@latest' "$work/uv.log" 2>/dev/null; echo $?)" "uv: $(cat "$work/uv.log" 2>/dev/null)"
+  "$(grep -qxF 'tool install graphifyy[all]@latest' "$work/uv.log" 2>/dev/null; echo $?)" "uv: $(cat "$work/uv.log" 2>/dev/null)"
 cfg_reset
 
 echo "tool toggles"
@@ -1588,8 +1595,8 @@ out=$(cd "$rc_repo" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=cod
 check "codebase-memory missing next to another tool is skipped, not fatal" \
   "$([ $rc = 0 ] && grep -q 'codebase-memory-mcp missing, skipped' <<<"$out"; echo $?)" "rc=$rc out: $out"
 out=$(cd "$rc_repo" && PATH="$work/bin-nocbm:/usr/bin:/bin" "$cli" setup 2>&1); rc=$?
-check "setup with codebase-memory on and missing stops before changing anything" \
-  "$([ $rc != 0 ] && grep -q 'codebase-memory-mcp missing' <<<"$out" && [ ! -e "$rc_repo/.gitignore" ]; echo $?)" "rc=$rc out: $out"
+check "setup with codebase-memory on, missing and no installer stops before changing anything" \
+  "$([ $rc != 0 ] && grep -q 'need pnpm or npm to install codebase-memory-mcp' <<<"$out" && [ ! -e "$rc_repo/.gitignore" ]; echo $?)" "rc=$rc out: $out"
 
 out=$(cd "$rc_repo" && "$cli" doctor 2>&1)
 check "doctor reports the repo's codebase-memory project" "$(grep -qE "^  codebase-memory +indexed as p-cbm$" <<<"$out"; echo $?)" "got: $out"
@@ -1713,7 +1720,7 @@ check "qmd alone and missing fails the build" "$([ $rc != 0 ] && grep -q 'qmd mi
 out=$(cd "$rq" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=codegraph,qmd "$cli" build 2>&1); rc=$?
 check "qmd missing next to another tool is skipped, not fatal" "$([ $rc = 0 ] && grep -q 'qmd missing, skipped' <<<"$out"; echo $?)" "rc=$rc out: $out"
 out=$(cd "$rq" && PATH="$work/bin-nocbm:/usr/bin:/bin" REPO_INTEL_TOOLS=qmd "$cli" setup 2>&1); rc=$?
-check "setup with qmd on and missing stops before running anything" "$([ $rc != 0 ] && grep -q 'qmd missing' <<<"$out"; echo $?)" "rc=$rc out: $out"
+check "setup with qmd on, missing and no installer stops before running anything" "$([ $rc != 0 ] && grep -q 'need pnpm or npm to install qmd' <<<"$out"; echo $?)" "rc=$rc out: $out"
 
 rm -f "$work/pnpm.log" "$work/claude.log"
 out=$(cd "$rq" && PATH=$(install_path bin-jq bin-pnpm bin-claude) "$cli" install 2>&1); rc=$?

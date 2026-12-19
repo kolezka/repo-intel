@@ -9,14 +9,14 @@ Usage: repo-intel <command> [options]
   doctor                     Report tools, config, graphs (and if stale), the CLAUDE.md import
                              and duplicate global hooks
   install [graphify|codegraph|codebase-memory|qmd|claude-md|all]
-                             Install or upgrade to latest (graphify via uv/pipx, codegraph via pnpm/npm),
+                             Install or upgrade to latest (graphify as graphifyy[all] via uv/pipx, codegraph via pnpm/npm),
                              install codebase-memory-mcp and qmd via pnpm/npm if they are not on
                              PATH yet and register their MCP servers for Claude Code,
                              and reference this plugin's CLAUDE.md from the global one
                              (${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md) through a version-free
                              link at ${CLAUDE_CONFIG_DIR:-~/.claude}/repo-intel/CLAUDE.md
-  setup                      In the current git repo: index codegraph, add .gitignore
-                             entries, install graphify git hooks, then build
+  setup                      In the current git repo: run install, index codegraph, add
+                             .gitignore entries, install graphify git hooks, then build
   config --global [--backend B [--model M] [--base-url URL]] [--tools T]
                              Write the machine-wide fallback. The primary place for
                              these settings is `/plugin configure` (plugin repo-intel),
@@ -369,6 +369,8 @@ install_claude_md() {
   info "$target now imports $stable${backup:+; backup at $backup (undo: cp \"$backup\" \"$target\")}"
 }
 
+graphify_spec='graphifyy[all]'
+
 cmd_install() {
   local what=${1:-all} v
   case $what in
@@ -386,19 +388,15 @@ cmd_install() {
     [[ $USE_QMD == 1 ]] || info "qmd skipped (tools=$TOOLS)"
   fi
   if [[ $what == graphify || ( $what == all && $USE_GRAPHIFY == 1 ) ]]; then
-    # uv resolves `pkg@latest` to the newest release and reinstalls over
-    # whatever is there, so no separate --upgrade/--force is needed.
-    if have uv; then uv tool install graphifyy@latest
-    # pipx has no @latest; `install` on an already-managed venv errors, so
-    # upgrade it instead. `have graphify` alone is not enough: brew, uv or a
-    # manual install can put graphify on PATH without pipx managing it, and
-    # `pipx upgrade` on a package pipx never installed fails with "not
-    # installed". Ask pipx directly.
-    elif have pipx; then
-      if pipx list --short 2>/dev/null | awk '$1 == "graphifyy" { f = 1 } END { exit !f }'; then
-        pipx upgrade graphifyy
-      else pipx install graphifyy; fi
-    else die "need uv or pipx to install graphify (package: graphifyy)"; fi
+    # Always the newest release with every optional extra, so a graph never
+    # silently skips file types a minimal install lacks.
+    # uv resolves `pkg[extra]@latest` and reinstalls over whatever is there.
+    if have uv; then uv tool install "$graphify_spec@latest"
+    # pipx has no @latest, and `pipx upgrade` keeps the extras of the first install,
+    # so a venv made without [all] would never gain them. --force rebuilds the venv
+    # from the newest release whether or not pipx already manages graphifyy.
+    elif have pipx; then pipx install --force "$graphify_spec"
+    else die "need uv or pipx to install graphify (package: $graphify_spec)"; fi
     if have graphify; then
       v=$(graphify --version 2>/dev/null || true)
       [[ -n $v ]] && info "graphify: $v"
@@ -465,11 +463,16 @@ graphify_hooks_installed() {
 
 cmd_setup() {
   local root; root=$(repo_root)
+  # Setup is the one command a user runs, so it installs or upgrades the tools the
+  # tools setting turns on itself instead of sending them to `repo-intel install`.
+  cmd_install all
   resolve_tools
-  if [[ $USE_CODEGRAPH == 1 ]]; then have codegraph || die "codegraph missing (run: repo-intel install)"; fi
-  if [[ $USE_GRAPHIFY == 1 ]]; then have graphify || die "graphify missing (run: repo-intel install)"; fi
-  if [[ $USE_CODEBASE_MEMORY == 1 ]]; then have "$cbm" || die "$cbm missing (run: repo-intel install)"; fi
-  if [[ $USE_QMD == 1 ]]; then have qmd || die "qmd missing (run: repo-intel install)"; fi
+  # Still checked: an installer can succeed yet leave the binary off PATH (uv's tool bin dir).
+  local off="is not on PATH after installing it; add the installer's bin directory to PATH (for uv: uv tool update-shell)"
+  if [[ $USE_CODEGRAPH == 1 ]]; then have codegraph || die "codegraph $off"; fi
+  if [[ $USE_GRAPHIFY == 1 ]]; then have graphify || die "graphify $off"; fi
+  if [[ $USE_CODEBASE_MEMORY == 1 ]]; then have "$cbm" || die "$cbm $off"; fi
+  if [[ $USE_QMD == 1 ]]; then have qmd || die "qmd $off"; fi
   ensure_gitignore "$root"
   if [[ $USE_CODEGRAPH == 1 && ! -d $root/.codegraph ]]; then (cd "$root" && codegraph init -y); fi
   if [[ $USE_GRAPHIFY == 1 ]]; then (cd "$root" && graphify hook install)
